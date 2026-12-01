@@ -177,6 +177,8 @@ void ConfigStore::load() {
                     _cfg.pumpFlowAutoCal = doc["pumpFlowAutoCal"].as<uint8_t>() ? 1 : 0;
                 if (doc.containsKey("pressureCtrlMode"))
                     _cfg.pressureCtrlMode = doc["pressureCtrlMode"].as<uint8_t>() ? 1 : 0;
+                if (doc.containsKey("ledMode"))
+                    _cfg.ledMode = doc["ledMode"].as<uint8_t>() ? 1 : 0;
             }
         }
     }
@@ -207,6 +209,7 @@ void ConfigStore::load() {
     _cfg.pumpFlowScale = flowScaleClamp(_cfg.pumpFlowScale);
     _cfg.pumpFlowAutoCal = _cfg.pumpFlowAutoCal ? 1 : 0;
     _cfg.pressureCtrlMode = (_cfg.pressureCtrlMode > 1) ? 1 : _cfg.pressureCtrlMode;
+    _cfg.ledMode = (_cfg.ledMode > 1) ? LED_MODE_DEFAULT : _cfg.ledMode;
 
     // Self-heal: make sure the derived limits always agree with the sensor range.
     if (_cfg.maxSafetyPressureBar <= 0.05f) {
@@ -298,7 +301,8 @@ bool ConfigStore::saveUnlocked() {
         "  \"scaleLagAutoLearn\": %u,\n"
         "  \"pumpFlowScale\": %.3f,\n"
         "  \"pumpFlowAutoCal\": %u,\n"
-        "  \"pressureCtrlMode\": %u\n"
+        "  \"pressureCtrlMode\": %u,\n"
+        "  \"ledMode\": %u\n"
         "}\n",
         pumpPreset(_cfg.pumpModel).key,
         _cfg.sensorRange == SENSOR_1_2MPA ? "1.2" : "1.6",
@@ -314,7 +318,8 @@ bool ConfigStore::saveUnlocked() {
         _cfg.ledBrightness, _cfg.topologyTimeoutSec,
         _cfg.complianceMlPerBar, _cfg.pumpPqExponent,
         (unsigned)_cfg.scaleSlopeWindowMs, (unsigned)_cfg.scaleLagAutoLearn,
-        _cfg.pumpFlowScale, (unsigned)_cfg.pumpFlowAutoCal, (unsigned)_cfg.pressureCtrlMode);
+        _cfg.pumpFlowScale, (unsigned)_cfg.pumpFlowAutoCal, (unsigned)_cfg.pressureCtrlMode,
+        (unsigned)_cfg.ledMode);
     f.print(buf);
     f.close();
 

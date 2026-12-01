@@ -141,10 +141,12 @@ struct SystemConfig {
     uint8_t  pumpFlowAutoCal;          // 1 = calibrate pumpFlowScale against the scale after each shot
     // --- pressure loop (version 8) --------------------------------------------------------------
     uint8_t  pressureCtrlMode;         // 0 = classic FF+PID, 1 = adaptive (default, pid_controller.h)
+    // --- status LED output mode (version 9) -----------------------------------------------------
+    uint8_t  ledMode;                  // 0 = WS2812 WLED, 1 = 3 discrete LEDs
 };
 
 #define SB_CFG_MAGIC   0x53424331UL   // 'S','B','C','1'
-#define SB_CFG_VERSION 8
+#define SB_CFG_VERSION 9
 
 // The size of the struct at each older version that only appended fields to the one before it.
 // ConfigStore::load() carries such a blob over in full and defaults only the newer fields.
@@ -153,7 +155,8 @@ struct SystemConfig {
 #define SB_CFG_APPEND_ONLY_SIZES                                   \
     { 5, offsetof(SystemConfig, complianceMlPerBar) },             \
     { 6, offsetof(SystemConfig, pumpFlowScale) },                  \
-    { 7, offsetof(SystemConfig, pressureCtrlMode) }
+    { 7, offsetof(SystemConfig, pressureCtrlMode) },               \
+    { 8, offsetof(SystemConfig, ledMode) }
 
 // Sensor full-scale pressure per SensorRange
 static constexpr float SB_PRESSURE_FS[SENSOR_RANGE_COUNT] = {12.0f, 16.0f};
@@ -207,6 +210,7 @@ inline SystemConfig sbConfigDefaults() {
     c.pumpFlowScale         = 1.0f;
     c.pumpFlowAutoCal       = 1;
     c.pressureCtrlMode      = 1;
+    c.ledMode               = LED_MODE_DEFAULT;
     return c;
 }
 

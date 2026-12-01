@@ -16,9 +16,11 @@ bench is described in [Testing.md](Testing.md). Wiring is in [Hardware.md](Hardw
 | JDK 17 and the Android SDK | Android app only | The SDK path goes in `android-app/local.properties` (`sdk.dir=...`) |
 | A C++17 compiler | Host regression tests only | See [Testing.md](Testing.md) |
 
-The controller targets an **ESP32-S3-WROOM-1-N8R8** (8 MB flash, 8 MB octal PSRAM). For an N16R8
-module set `board_upload.flash_size = 16MB` in `platformio.ini`. The repository ships only
-`partitions_8MB.csv`, which also fits a 16 MB chip and leaves the upper 8 MB unused.
+The controller targets an **ESP32-S3-WROOM-1-N8R8** (8 MB flash, 8 MB octal PSRAM) by default
+(`esp32s3`, `partitions_8MB.csv`), and also supports **ESP32-S3-WROOM-1-N16R8** (16 MB flash, 8 MB
+octal PSRAM) via environment `esp32s3-16mb` / `./flash.sh --16mb` and `partitions_16MB.csv` (4 MB
+dual-OTA slots + 7.875 MB LittleFS). `partitions_8MB.csv` also works on a 16 MB chip and leaves
+the upper 8 MB unused.
 
 ## Build and flash
 
@@ -45,7 +47,9 @@ and polls four times because macOS sometimes drops a freshly attached board for 
 | `--erase` | Erase the whole flash before writing (same safeguards) |
 | `--no-backup` | Skip the backup before a destructive step |
 | `--yes` | Do not ask before a destructive step (required when there is no terminal) |
-| `--no-reset` | Flash without toggling DTR/RTS, using env `esp32s3-bootloader` |
+| `--no-reset` | Flash without toggling DTR/RTS, using env `esp32s3-bootloader` (or `esp32s3-16mb-bootloader` with `--16mb`) |
+| `--16mb` | Build and flash the 16 MB partition layout (`esp32s3-16mb`) for N16R8 modules |
+| `-e <env>` | Build and flash an explicit PlatformIO environment (e.g., `esp32s3-pcb-16mb`, `esp32s3-pcb`) |
 | `--no-monitor` | Do not open the console afterwards |
 | `--dry-run` | Print the commands and run nothing |
 
@@ -61,13 +65,19 @@ current dashboard and no filesystem upload is needed.
 
 | Env | Use | Build and flash |
 |---|---|---|
-| `esp32s3` | Normal firmware (`SB_BENCH=0`). Default for `pio run` and `flash.sh`. | `./flash.sh` |
+| `esp32s3` | Normal 8 MB firmware (`SB_BENCH=0`). Default for `pio run` and `flash.sh`. | `./flash.sh` |
+| `esp32s3-16mb` | 16 MB flash firmware for N16R8 (`partitions_16MB.csv`, 4 MB dual-OTA + 7.875 MB LittleFS) | `./flash.sh --16mb` |
+| `esp32s3-pcb` | Custom PCB 8 MB build (`LED_MODE_DEFAULT=1` for 3 discrete R/G/B LEDs) | `./flash.sh -e esp32s3-pcb` |
+| `esp32s3-pcb-16mb` | Custom PCB 16 MB build for N16R8 (`partitions_16MB.csv` + `LED_MODE_DEFAULT=1`) | `./flash.sh -e esp32s3-pcb-16mb` |
 | `esp32s3-bench` | Bench firmware (`SB_BENCH=1`): adds the bench console commands and the pressure, weight and duty injection endpoints | `pio run -e esp32s3-bench -t upload --upload-port <port>` |
 | `esp32s3-uart` | Removes the USB CDC console flags, so `Serial` is UART0 (the console listens on both either way) | `pio run -e esp32s3-uart -t upload --upload-port <port>` |
-| `esp32s3-bootloader` | Uploads with `--before no_reset`, for a board already held in the ROM downloader | `./flash.sh --no-reset` |
+| `esp32s3-bootloader` | Uploads 8 MB build with `--before no_reset`, for a board already held in the ROM downloader | `./flash.sh --no-reset` |
+| `esp32s3-16mb-bootloader` | Uploads 16 MB build with `--before no_reset`, for an N16R8 board in the ROM downloader | `./flash.sh --16mb --no-reset` |
 
-`flash.sh` always builds `esp32s3` (or `esp32s3-bootloader` with `--no-reset`). To run the bench
-firmware, flash it with the `pio` command above and open the console with `./monitor.sh -p <port>`.
+`flash.sh` builds `esp32s3` by default, `esp32s3-16mb` with `--16mb` (plus `-bootloader` variants
+with `--no-reset`), or any environment passed via `-e <env>`. To run the bench firmware, flash it
+with the `pio` command above (or `./flash.sh -e esp32s3-bench`) and open the console with
+`./monitor.sh -p <port>`.
 **Never install the bench firmware in a machine that is in use:** `duty` and `manual` drive the
 pump with the pressure loop bypassed.
 
@@ -90,8 +100,8 @@ identical to the computer. `./upload_echo5.sh` (also `android-app/upload.sh`) co
 ## What a flash erases
 
 The controller keeps the brew ledger (`/history`), the profiles (`/profiles`) and a copy of its
-settings (`/config.json`) in the LittleFS partition (`0x610000`, 1.875 MB). The settings are also
-stored in NVS, together with the Wi-Fi credentials.
+settings (`/config.json`) in the LittleFS partition (`0x610000`, 1.875 MB on 8 MB; `0x810000`,
+7.875 MB on 16 MB). The settings are also stored in NVS, together with the Wi-Fi credentials.
 
 | Operation | Writes | Ledger and profiles | Settings and Wi-Fi |
 |---|---|---|---|
@@ -114,14 +124,15 @@ tools/fs_backup.py restore --port /dev/cu.usbmodem101 --file backups/littlefs-<t
 ### Checking what is on the chip
 
 ```bash
-~/.platformio/penv/bin/python tools/verify_flash.py [--port <port>] [--fs]
+~/.platformio/penv/bin/python tools/verify_flash.py [--port <port>] [--16mb] [-e <env>] [--fs]
 ```
 
 This reads the flash back and checks the chip identity, the partition table, the SHA-256 of the
-whole app image against `.pio/build/esp32s3/firmware.bin`, and that the gzipped dashboard is
-embedded. The LittleFS partition is only reported, because it is expected to differ from a local
-build. Pass `--fs` only when you flashed the filesystem and want it to match. The tool compares
-against the `esp32s3` build, so after flashing the bench firmware it reports a mismatch.
+whole app image against `.pio/build/<env>/firmware.bin` (`esp32s3` by default, `esp32s3-16mb` with
+`--16mb`), and that the gzipped dashboard is embedded. The LittleFS partition is only reported,
+because it is expected to differ from a local build. Pass `--fs` only when you flashed the
+filesystem and want it to match. The tool compares against the selected environment (default
+`esp32s3`), so pass `-e <env>` (or `--16mb`) after flashing another build.
 
 ### When the upload keeps failing
 

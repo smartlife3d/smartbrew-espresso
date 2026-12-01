@@ -305,7 +305,7 @@ it re-associates to get a fresh DHCP address, but never while a shot is running.
 
 ## 12. Storage, OTA and partitions
 
-`partitions_8MB.csv`:
+`partitions_8MB.csv` (default 8 MB layout):
 
 | Partition | Offset | Size | Contents |
 | :--- | :--- | :--- | :--- |
@@ -314,6 +314,16 @@ it re-associates to get a fresh DHCP address, but never while a shot is running.
 | `app0` / `app1` | 0x10000 / 0x310000 | 3 MB each | Firmware, including the gzipped dashboard. |
 | `spiffs` (LittleFS) | 0x610000 | 1.875 MB | `/config.json`, `/profiles`, `/history` (15 shots, round robin). |
 | `coredump` | 0x7F0000 | 64 KB | Crash dump. |
+
+`partitions_16MB.csv` (`esp32s3-16mb` / `esp32s3-pcb-16mb`, for N16R8 16 MB modules):
+
+| Partition | Offset | Size | Contents |
+| :--- | :--- | :--- | :--- |
+| `nvs` | 0x9000 | 20 KB | Config mirror (binary blob). |
+| `otadata` | 0xE000 | 8 KB | Active OTA slot. |
+| `app0` / `app1` | 0x10000 / 0x410000 | 4 MB each | Firmware, including the gzipped dashboard. |
+| `spiffs` (LittleFS) | 0x810000 | 7.875 MB | `/config.json`, `/profiles`, `/history`. |
+| `coredump` | 0xFF0000 | 64 KB | Crash dump. |
 
 The config is loaded from NVS and overlaid with `/config.json`; `save()` writes both. A firmware
 flash leaves LittleFS alone. `pio run -t uploadfs` replaces the whole partition and erases the

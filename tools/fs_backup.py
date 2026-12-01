@@ -9,7 +9,8 @@ everything the user owns:
     /config.json       the controller configuration
 
 `pio run -t uploadfs` writes a freshly built filesystem image over the WHOLE partition
-(0x610000, 0x1E0000 bytes). It does not merge: everything that was in there is gone.
+(0x610000 / 0x1E0000 bytes on 8 MB, 0x810000 / 0x7E0000 bytes on 16 MB). It does not merge:
+everything that was in there is gone.
 `pio run -t erase` takes the whole flash with it. A plain `pio run -t upload` touches
 neither, so a normal firmware update keeps the ledger.
 
@@ -18,16 +19,18 @@ This tool makes the destructive paths recoverable:
     tools/fs_backup.py backup  --port /dev/cu.usbmodem101
     tools/fs_backup.py restore --port /dev/cu.usbmodem101 --file backups/littlefs-....bin
 
-`backup` reads the partition off the board into a file. `restore` writes such a file
+`backup` reads the partition off the board into a file (auto-detecting the 8 MB or 16 MB
+partition offset/size from the board unless `--16mb` is passed). `restore` writes such a file
 back, putting the ledger, the profiles and the config exactly as they were.
 
-Run:  ~/.platformio/penv/bin/python tools/fs_backup.py backup --port /dev/cu.usbmodemXXXX
+Run:  ~/.platformio/penv/bin/python tools/fs_backup.py backup --port /dev/cu.usbmodemXXXX [--16mb]
 """
 
 import argparse
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,10 +38,10 @@ ESPTOOL = os.path.expanduser(
     "~/.platformio/packages/tool-esptoolpy/esptool.py")
 PY = os.path.expanduser("~/.platformio/penv/bin/python")
 
-# The 'spiffs' partition from partitions_8MB.csv - the same entry PlatformIO names
-# "littlefs" because board_build.filesystem = littlefs.
-FS_OFFSET = 0x610000
-FS_SIZE = 0x1E0000
+# The 'spiffs' partition from partitions_8MB.csv / partitions_16MB.csv - the same entry PlatformIO
+# names "littlefs" because board_build.filesystem = littlefs.
+FS_OFFSET_8MB, FS_SIZE_8MB = 0x610000, 0x1E0000
+FS_OFFSET_16MB, FS_SIZE_16MB = 0x810000, 0x7E0000
 FS_LABEL = "littlefs"
 
 # esptool's default of 115200 baud takes about 3.5 minutes for the 1.9 MB partition through a
@@ -98,16 +101,58 @@ def port_busy(port):
     return True
 
 
-def do_backup(port, out, baud):
+def detect_fs_partition(port, baud):
+    """Read the on-flash partition table at 0x8000 and return (offset, size) for LittleFS/SPIFFS."""
+    fd, tmp = tempfile.mkstemp(prefix="sb_part_", suffix=".bin")
+    os.close(fd)
+    try:
+        cmd = [PY, ESPTOOL, "--port", port, "--chip", "esp32s3", "--baud", str(baud),
+               "read_flash", "0x8000", "0x1000", tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            return None
+        d = open(tmp, "rb").read()
+        off = 0
+        while off + 32 <= len(d):
+            if d[off:off + 2] != b"\xAA\x50":
+                break
+            ptype = d[off + 2]
+            subtype = d[off + 3]
+            poff = int.from_bytes(d[off + 4:off + 8], "little")
+            psize = int.from_bytes(d[off + 8:off + 12], "little")
+            lbl = d[off + 12:off + 28].split(b"\x00")[0].decode("ascii", "replace")
+            if poff == 0 and psize == 0:
+                break
+            if (ptype == 0x01 and subtype == 0x82) or lbl in ("spiffs", "littlefs"):
+                return (poff, psize)
+            off += 32
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return None
+
+
+def resolve_fs_layout(port, baud, force_16mb):
+    """Return (offset, size, source_label) for the board's LittleFS partition."""
+    if force_16mb:
+        return FS_OFFSET_16MB, FS_SIZE_16MB, "16 MB (--16mb)"
+    detected = detect_fs_partition(port, baud)
+    if detected:
+        return detected[0], detected[1], "detected from partition table"
+    return FS_OFFSET_8MB, FS_SIZE_8MB, "8 MB default"
+
+
+def do_backup(port, out, baud, force_16mb=False):
     if not port:
         print("  no port - pass --port or set PORT")
         return 2
     if port_busy(port):
         return 1
 
-    print(f"{DIM}reading the {FS_LABEL} partition off {port} ...{OFF}\n")
+    fs_offset, fs_size, layout_src = resolve_fs_layout(port, baud, force_16mb)
+    print(f"{DIM}reading the {FS_LABEL} partition @0x{fs_offset:X} ({fs_size:,} B, {layout_src}) off {port} ...{OFF}\n")
     tmp = out + ".part"
-    r = esptool(port, baud, "read_flash", hex(FS_OFFSET), hex(FS_SIZE), tmp)
+    r = esptool(port, baud, "read_flash", hex(fs_offset), hex(fs_size), tmp)
     if r.returncode != 0 or not os.path.exists(tmp):
         print(f"\n{RED}read failed{OFF}")
         print("\n  If the board is not in the downloader: hold BOOT, tap RESET, release BOOT.")
@@ -115,8 +160,8 @@ def do_backup(port, out, baud):
         return 1
 
     size = os.path.getsize(tmp)
-    if size != FS_SIZE:
-        print(f"{RED}short read{OFF}: got {size:,} B, expected {FS_SIZE:,} B")
+    if size != fs_size:
+        print(f"{RED}short read{OFF}: got {size:,} B, expected {fs_size:,} B")
         os.remove(tmp)
         return 1
 
@@ -129,7 +174,7 @@ def do_backup(port, out, baud):
     return 0
 
 
-def do_restore(port, path, baud):
+def do_restore(port, path, baud, force_16mb=False):
     if not port:
         print("  no port - pass --port or set PORT")
         return 2
@@ -139,13 +184,14 @@ def do_restore(port, path, baud):
     if port_busy(port):
         return 1
 
+    fs_offset, fs_size, layout_src = resolve_fs_layout(port, baud, force_16mb)
     size = os.path.getsize(path)
-    if size != FS_SIZE:
-        print(f"{RED}wrong size{OFF}: {path} is {size:,} B, expected {FS_SIZE:,} B")
+    if size != fs_size:
+        print(f"{RED}wrong size{OFF}: {path} is {size:,} B, expected {fs_size:,} B ({layout_src})")
         return 1
 
-    print(f"{DIM}writing {size:,} B back to {FS_LABEL} at 0x{FS_OFFSET:X} on {port} ...{OFF}\n")
-    r = esptool(port, baud, "write_flash", hex(FS_OFFSET), path)
+    print(f"{DIM}writing {size:,} B back to {FS_LABEL} at 0x{fs_offset:X} ({layout_src}) on {port} ...{OFF}\n")
+    r = esptool(port, baud, "write_flash", hex(fs_offset), path)
     if r.returncode != 0:
         print(f"\n{RED}write failed{OFF}")
         print("\n  If the board is not in the downloader: hold BOOT, tap RESET, release BOOT.")
@@ -168,19 +214,23 @@ def main() -> int:
     b.add_argument("--baud", type=int, default=DEFAULT_BAUD,
                    help="serial speed (default: %(default)s)")
     b.add_argument("--out", default="", help="output file (default: backups/littlefs-<time>.bin)")
+    b.add_argument("--16mb", dest="flash_16mb", action="store_true",
+                   help="use the 16 MB LittleFS layout (0x810000, 0x7E0000) instead of auto-detecting")
 
     r = sub.add_parser("restore", help="write a saved partition image back to the board")
     r.add_argument("--port", default=os.environ.get("PORT", ""))
     r.add_argument("--baud", type=int, default=DEFAULT_BAUD,
                    help="serial speed (default: %(default)s)")
     r.add_argument("--file", required=True, help="image produced by 'backup'")
+    r.add_argument("--16mb", dest="flash_16mb", action="store_true",
+                   help="use the 16 MB LittleFS layout (0x810000, 0x7E0000) instead of auto-detecting")
 
     args = ap.parse_args()
 
     if args.cmd == "backup":
         out = args.out or default_out()
-        return do_backup(resolve_port(args.port), out, args.baud)
-    return do_restore(resolve_port(args.port), args.file, args.baud)
+        return do_backup(resolve_port(args.port), out, args.baud, args.flash_16mb)
+    return do_restore(resolve_port(args.port), args.file, args.baud, args.flash_16mb)
 
 
 if __name__ == "__main__":

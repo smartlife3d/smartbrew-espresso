@@ -22,6 +22,8 @@
 #    ./flash.sh --no-backup              do not take a LittleFS backup before a destructive step
 #    ./flash.sh --yes                    do not ask before a destructive step
 #    ./flash.sh --no-reset               flash without toggling DTR/RTS (for ROM bootloader mode)
+#    ./flash.sh --16mb                   build/flash the 16 MB layout (N16R8: esp32s3-16mb)
+#    ./flash.sh -e esp32s3-pcb-16mb      build/flash an explicit PlatformIO environment
 #    ./flash.sh --no-monitor             flash without opening the console
 #    ./flash.sh -m                       open the monitor afterwards (same as ./monitor.sh)
 #    (the console opens automatically after a successful flash, on the same port)
@@ -66,12 +68,14 @@ DO_ERASE=0
 DO_BACKUP=1
 ASSUME_YES=0
 NO_RESET=0
+USE_16MB=0
 OPEN_MONITOR=1
 UPLOAD_SPEED="921600"
 DRY_RUN=0
 LIST_ONLY=0
 SB_WANT_PORT=""
 SB_WANT_INDEX=""
+SB_WANT_ENV=""
 FORGET_PORT=0
 # The port of the last successful flash. Per machine, so it is git-ignored.
 LAST_PORT_FILE="$SCRIPT_DIR/.last_port"
@@ -92,6 +96,8 @@ flash.sh - build, flash and monitor the Smart Brew controller
   ./flash.sh --no-backup              skip the LittleFS backup taken before a destructive step
   ./flash.sh --yes                    do not ask before a destructive step
   ./flash.sh --no-reset               flash without toggling DTR/RTS (for ROM bootloader mode)
+  ./flash.sh --16mb                   build/flash the 16 MB layout (N16R8: esp32s3-16mb)
+  ./flash.sh -e|--env <env>           build/flash an explicit PlatformIO environment
   ./flash.sh --no-monitor             flash without opening the console
   ./flash.sh -m                       open the monitor afterwards (same as ./monitor.sh)
   ./flash.sh --dry-run                print the commands, run nothing
@@ -134,6 +140,9 @@ while [[ $# -gt 0 ]]; do
         --no-backup)  DO_BACKUP=0; shift ;;
         -y|--yes)     ASSUME_YES=1; shift ;;
         --no-reset)   NO_RESET=1; shift ;;
+        --16mb)       USE_16MB=1; shift ;;
+        -e|--env)     [[ -n "${2:-}" ]] || die "option '$1' requires an environment name" 1; SB_WANT_ENV="$2"; shift 2 ;;
+        -e=*|--env=*) SB_WANT_ENV="${1#*=}"; [[ -n "$SB_WANT_ENV" ]] || die "option '${1%%=*}' requires an environment name" 1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         --forget-port) FORGET_PORT=1; shift ;;
         -h|--help)    usage 0 ;;
@@ -274,10 +283,21 @@ sb_backup_littlefs() {
 
 FAILED=0
 
-PIO_ENV="esp32s3"
-if (( NO_RESET )); then
+if [[ -n "$SB_WANT_ENV" ]]; then
+    if (( USE_16MB || NO_RESET )); then
+        die "cannot combine -e/--env with --16mb or --no-reset (pick the full env name with -e)" 1
+    fi
+    PIO_ENV="$SB_WANT_ENV"
+elif (( USE_16MB && NO_RESET )); then
+    PIO_ENV="esp32s3-16mb-bootloader"
+elif (( USE_16MB )); then
+    PIO_ENV="esp32s3-16mb"
+elif (( NO_RESET )); then
     PIO_ENV="esp32s3-bootloader"
+else
+    PIO_ENV="esp32s3"
 fi
+info "Environment: $PIO_ENV"
 
 # --- data safety ------------------------------------------------------------------------------
 # --erase takes the whole flash, --fs/--fs-only replace the whole LittleFS partition. Both lose
@@ -302,15 +322,17 @@ if (( DO_FS || DO_ERASE )); then
 fi
 
 # --- firmware -------------------------------------------------------------------------------
+# Run erase and upload in separate `pio run` calls: combining `-t erase -t upload` in a single
+# PlatformIO invocation disables LDF (Finder ~ off), which breaks header discovery on clean builds.
 if (( DO_APP )); then
-    CMD=(pio run -e "$PIO_ENV" -t upload --upload-port "$PORT")
     if (( DO_ERASE )); then
-        CMD=(pio run -e "$PIO_ENV" -t erase -t upload --upload-port "$PORT")
-        info "Erasing flash, then uploading firmware..."
-    else
-        info "Building and uploading firmware..."
+        info "Erasing flash ($PIO_ENV)..."
+        run pio run -e "$PIO_ENV" -t erase --upload-port "$PORT" || FAILED=1
     fi
-    run "${CMD[@]}" || FAILED=1
+    if (( ! FAILED )); then
+        info "Building and uploading firmware ($PIO_ENV)..."
+        run pio run -e "$PIO_ENV" -t upload --upload-port "$PORT" || FAILED=1
+    fi
     if (( FAILED )); then
         say ""
         warn "firmware upload failed."

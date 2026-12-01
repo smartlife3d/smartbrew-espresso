@@ -481,7 +481,7 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
             "\"topologyTimeoutSec\":%u,\"pressureFsBar\":%.1f,\"safetyBar\":%.2f,"
             "\"complianceMlPerBar\":%.2f,\"pumpPqExponent\":%.3f,\"pumpPqExponentActive\":%.3f,"
             "\"scaleSlopeWindowMs\":%u,\"scaleLagAutoLearn\":%u,"
-            "\"pumpFlowScale\":%.3f,\"pumpFlowAutoCal\":%u,\"pressureCtrlMode\":%u}",
+            "\"pumpFlowScale\":%.3f,\"pumpFlowAutoCal\":%u,\"pressureCtrlMode\":%u,\"ledMode\":%u}",
             pumpPreset(c.pumpModel).key, c.pumpModel,
             c.sensorRange == SENSOR_1_2MPA ? "1.2" : "1.6", c.mainsMode,
             (unsigned)g_psm.mainsHz(), c.useAds1115,
@@ -497,7 +497,8 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
             g_config.pressureFsBar(), g_config.safetyPressureBar(),
             c.complianceMlPerBar, c.pumpPqExponent, g_pid.pqExponent(),
             (unsigned)c.scaleSlopeWindowMs, (unsigned)c.scaleLagAutoLearn,
-            c.pumpFlowScale, (unsigned)c.pumpFlowAutoCal, (unsigned)c.pressureCtrlMode);
+            c.pumpFlowScale, (unsigned)c.pumpFlowAutoCal, (unsigned)c.pressureCtrlMode,
+            (unsigned)c.ledMode);
         sendJson(r, String(b));
     });
 
@@ -564,6 +565,10 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
             c.pumpFlowAutoCal = doc["pumpFlowAutoCal"].as<bool>() ? 1 : 0;
         if (doc.containsKey("pressureCtrlMode"))
             c.pressureCtrlMode = doc["pressureCtrlMode"].as<int>() ? 1 : 0;
+        if (doc.containsKey("ledMode")) {
+            c.ledMode = doc["ledMode"].as<int>() ? 1 : 0;
+            g_statusLed.setMode(c.ledMode);
+        }
         if (doc.containsKey("otaGitHubUrl"))  strlcpy(c.otaGitHubUrl, doc["otaGitHubUrl"] | "", sizeof(c.otaGitHubUrl));
         if (doc.containsKey("scaleMac"))      strlcpy(c.scaleMac, doc["scaleMac"] | "AUTO", sizeof(c.scaleMac));
         if (doc.containsKey("mcuHostname")) {

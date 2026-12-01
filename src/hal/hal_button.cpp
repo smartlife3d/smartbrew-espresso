@@ -151,10 +151,55 @@ void ButtonRelay::service() {
 // -------------------------------------------------------------------------------------------------
 void StatusLed::begin() {
     _brightness = g_config.cfg().ledBrightness ? g_config.cfg().ledBrightness : 10;
+    _mode = g_config.cfg().ledMode ? 1 : 0;
     _manual = false;
     _nextUpdate = 0;
+    if (_mode == 1) {
+#if defined(PIN_LED_R) && PIN_LED_R >= 0
+        pinMode(PIN_LED_R, OUTPUT);
+#endif
+#if defined(PIN_LED_G) && PIN_LED_G >= 0
+        pinMode(PIN_LED_G, OUTPUT);
+#endif
+#if defined(PIN_LED_B) && PIN_LED_B >= 0
+        pinMode(PIN_LED_B, OUTPUT);
+#endif
+    }
     // Blue on boot
     setColor(0, 0, 255);
+}
+
+void StatusLed::setMode(uint8_t mode) {
+    const uint8_t next = mode ? 1 : 0;
+    if (next == _mode) return;
+    if (_mode == 1) {
+        // Release LEDC/GPIO outputs before handing PIN_RGB_LED (GPIO48) back to RMT WS2812.
+#if defined(PIN_LED_R) && PIN_LED_R >= 0
+        analogWrite(PIN_LED_R, 0);
+#endif
+#if defined(PIN_LED_G) && PIN_LED_G >= 0
+        analogWrite(PIN_LED_G, 0);
+        ledcDetach(PIN_LED_G);
+#endif
+#if defined(PIN_LED_B) && PIN_LED_B >= 0
+        analogWrite(PIN_LED_B, 0);
+#endif
+    } else {
+#if defined(PIN_RGB_LED) && PIN_RGB_LED >= 0
+        rgbLedWrite(PIN_RGB_LED, 0, 0, 0);
+#endif
+#if defined(PIN_LED_R) && PIN_LED_R >= 0
+        pinMode(PIN_LED_R, OUTPUT);
+#endif
+#if defined(PIN_LED_G) && PIN_LED_G >= 0
+        pinMode(PIN_LED_G, OUTPUT);
+#endif
+#if defined(PIN_LED_B) && PIN_LED_B >= 0
+        pinMode(PIN_LED_B, OUTPUT);
+#endif
+    }
+    _mode = next;
+    setColor(_r, _g, _b);
 }
 
 void StatusLed::setBrightness(uint8_t pct) {
@@ -169,9 +214,21 @@ void StatusLed::setColor(uint8_t r, uint8_t g, uint8_t b) {
     const uint8_t sr = (uint8_t)(((uint16_t)r * _brightness) / 100);
     const uint8_t sg = (uint8_t)(((uint16_t)g * _brightness) / 100);
     const uint8_t sb = (uint8_t)(((uint16_t)b * _brightness) / 100);
-#if defined(PIN_RGB_LED) && PIN_RGB_LED >= 0
-    rgbLedWrite(PIN_RGB_LED, sr, sg, sb);
+    if (_mode == 1) {
+#if defined(PIN_LED_R) && PIN_LED_R >= 0
+        analogWrite(PIN_LED_R, sr);
 #endif
+#if defined(PIN_LED_G) && PIN_LED_G >= 0
+        analogWrite(PIN_LED_G, sg);
+#endif
+#if defined(PIN_LED_B) && PIN_LED_B >= 0
+        analogWrite(PIN_LED_B, sb);
+#endif
+    } else {
+#if defined(PIN_RGB_LED) && PIN_RGB_LED >= 0
+        rgbLedWrite(PIN_RGB_LED, sr, sg, sb);
+#endif
+    }
 }
 
 void StatusLed::update(uint32_t nowMs, bool brewing, bool ready, bool fault) {

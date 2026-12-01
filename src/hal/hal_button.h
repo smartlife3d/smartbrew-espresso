@@ -79,7 +79,13 @@ extern ButtonRelay g_button;
 
 // ------------------------------------------------------------------------------------------------
 // Onboard status LED: blue=boot, green=ready, cyan=brewing, red=fault (docs/Hardware.md)
+// Supports both WS2812 RGB (mode 0) and 3 discrete R/G/B GPIO LEDs (mode 1).
 // ------------------------------------------------------------------------------------------------
+enum class LedMode : uint8_t {
+    WS2812 = 0,
+    DISCRETE_3LED = 1
+};
+
 class StatusLed {
 public:
     void begin();
@@ -87,11 +93,14 @@ public:
     void setColor(uint8_t r, uint8_t g, uint8_t b);
     void setBrightness(uint8_t pct);
     uint8_t brightness() const { return _brightness; }
+    void setMode(uint8_t mode);
+    uint8_t mode() const { return _mode; }
     void clearManual() { _manual = false; }
     void setManual(bool m = true) { _manual = m; }
 private:
     uint8_t _r = 0, _g = 0, _b = 0;
     uint8_t _brightness = 10;
+    uint8_t _mode = LED_MODE_DEFAULT;
     bool _manual = false;
     uint32_t _nextUpdate = 0;
 };

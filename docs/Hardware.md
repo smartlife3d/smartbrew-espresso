@@ -59,7 +59,7 @@ mistake can cause electric shock, fire or scalding.
 
 | Ref | Part | Alternative | Notes |
 |---|---|---|---|
-| U1 | ESP32-S3-DevKitC-1, **N8R8** module (8 MB flash, 8 MB octal PSRAM) | N16R8 | Build target `esp32s3-devkitc-1`, `partitions_8MB.csv`. N16R8 needs `board_upload.flash_size` changed and a 16 MB partition table (none ships with the repo). |
+| U1 | ESP32-S3-DevKitC-1, **N8R8** module (8 MB flash, 8 MB octal PSRAM) | N16R8 | Build target `esp32-s3-devkitc-1`, `partitions_8MB.csv` (default). For N16R8 full 16 MB layout use `esp32s3-16mb` (`./flash.sh --16mb`, `partitions_16MB.csv`). |
 | U2 | ADS1115 16-bit I²C ADC breakout | none fitted: ESP32 ADC1 on GPIO 1 | Auto-detected at boot; optional but more precise. |
 | U3 | `TLP222A` PhotoMOS relay (DIP-4) | `AQY212EH` (same pinout), `PC817` | See the opto notes in §1. |
 | MOD1 | RobotDyn AC Light Dimmer, 1 channel, with zero-cross | Own board: MOC3021 + BTA16-600B + zero-cross opto | Logic `VCC` from 3.3 V. |

@@ -64,10 +64,22 @@
 #endif
 
 // -------------------------------------------------------------------------------------------------
-// Onboard status LED (WS2812 on most S3 dev boards; plain GPIO on clones)
+// Onboard status LED (WS2812 WLED on DevKitC, or 3 discrete R/G/B LEDs on custom PCB)
 // -------------------------------------------------------------------------------------------------
 #ifndef PIN_RGB_LED
 #define PIN_RGB_LED 48
+#endif
+#ifndef PIN_LED_G
+#define PIN_LED_G 48          // Green status LED (shared with PIN_RGB_LED)
+#endif
+#ifndef PIN_LED_R
+#define PIN_LED_R 47          // Red status LED (fault)
+#endif
+#ifndef PIN_LED_B
+#define PIN_LED_B 21          // Blue/White status LED (boot / brewing cyan)
+#endif
+#ifndef LED_MODE_DEFAULT
+#define LED_MODE_DEFAULT 0    // 0 = WLED (WS2812 RGB), 1 = 3 discrete LEDs (R/G/B)
 #endif
 
 // -------------------------------------------------------------------------------------------------

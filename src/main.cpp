@@ -311,7 +311,7 @@ static void printHelp() {
     SB_LOGI("--- diagnostics --------------------------------------------------------------");
     SB_LOGI("  status | heap | scale | clear | help");
     SB_LOGI("  i2c                  check the ADS1115 bus: line levels and every device that answers");
-    SB_LOGI("  led [<r> <g> <b> | bright <0-100> | auto] control status LED brightness or color");
+    SB_LOGI("  led [<r> <g> <b> | bright <0-100> | mode wled|3led | auto] control status LED");
     SB_BANNER("");
 }
 
@@ -444,6 +444,22 @@ static void handleConsoleLine(char* line) {
         return;
     }
     if (strcasecmp(c0, "led") == 0) {
+        if (n > 2 && strcasecmp(tok[1], "mode") == 0) {
+            uint8_t m = 0;
+            if (strcasecmp(tok[2], "3led") == 0 || strcasecmp(tok[2], "1") == 0) {
+                m = 1;
+            } else if (strcasecmp(tok[2], "wled") == 0 || strcasecmp(tok[2], "0") == 0) {
+                m = 0;
+            } else {
+                SB_LOGI("Usage: led mode <wled|3led|0|1>");
+                return;
+            }
+            g_config.cfg().ledMode = m;
+            g_statusLed.setMode(m);
+            g_config.save();
+            SB_LOGI("LED mode set to %s (saved to config)", m ? "3-LED discrete" : "WLED (WS2812)");
+            return;
+        }
         if (n > 2 && strcasecmp(tok[1], "bright") == 0) {
             uint8_t b = (uint8_t)constrain(atoi(tok[2]), 0, 100);
             g_statusLed.setBrightness(b);

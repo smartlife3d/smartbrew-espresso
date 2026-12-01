@@ -11,7 +11,7 @@ EXPECTED to differ from the local filesystem build. Pass --fs when the operator 
 the board should match the local build (that means the filesystem was flashed, which also means
 the ledger was replaced).
 
-Run:  ~/.platformio/penv/bin/python tools/verify_flash.py [--port /dev/cu.usbmodemXXXX] [--fs]
+Run:  ~/.platformio/penv/bin/python tools/verify_flash.py [--port /dev/cu.usbmodemXXXX] [--16mb] [-e <env>] [--fs]
 """
 
 import argparse
@@ -23,18 +23,18 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-BUILD = os.path.join(ROOT, ".pio", "build", "esp32s3")
 ESPTOOL = os.path.expanduser(
     "~/.platformio/packages/tool-esptoolpy/esptool.py")
 PY = os.path.expanduser("~/.platformio/penv/bin/python")
 
-# docs/Architecture.md - the layout this project promises.
+# docs/Architecture.md - the layouts this project promises.
 #
-# The labels are the ones the board actually carries: partitions_8MB.csv declares the filesystem
-# partition with the "spiffs" subtype, so the on-flash label reads "spiffs". PlatformIO mounts and
-# writes it as LittleFS because platformio.ini sets board_build.filesystem = littlefs - the label in
-# the partition table is just the CSV's subtype name and carries no meaning of its own.
-EXPECTED_PARTITIONS = [
+# The labels are the ones the board actually carries: partitions_8MB.csv / partitions_16MB.csv
+# declare the filesystem partition with the "spiffs" subtype, so the on-flash label reads
+# "spiffs". PlatformIO mounts and writes it as LittleFS because platformio.ini sets
+# board_build.filesystem = littlefs - the label in the partition table is just the CSV's subtype
+# name and carries no meaning of its own.
+EXPECTED_PARTITIONS_8MB = [
     ("nvs",      0x9000,   0x5000),
     ("otadata",  0xE000,   0x2000),
     ("app0",     0x10000,  0x300000),
@@ -43,9 +43,18 @@ EXPECTED_PARTITIONS = [
     ("coredump", 0x7F0000, 0x10000),
 ]
 
+EXPECTED_PARTITIONS_16MB = [
+    ("nvs",      0x9000,   0x5000),
+    ("otadata",  0xE000,   0x2000),
+    ("app0",     0x10000,  0x400000),
+    ("app1",     0x410000, 0x400000),
+    ("spiffs",   0x810000, 0x7E0000),
+    ("coredump", 0xFF0000, 0x10000),
+]
+
 APP0_OFF = 0x10000
-FS_OFF = 0x610000
-FS_SIZE = 0x1E0000
+FS_OFF_8MB, FS_SIZE_8MB = 0x610000, 0x1E0000
+FS_OFF_16MB, FS_SIZE_16MB = 0x810000, 0x7E0000
 GREEN, RED, YEL, DIM, OFF = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
     GREEN = RED = YEL = DIM = OFF = ""
@@ -100,10 +109,20 @@ def parse_partition_table(d):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default=os.environ.get("PORT", ""))
+    ap.add_argument("--16mb", dest="flash_16mb", action="store_true",
+                    help="verify against the 16 MB partition layout (esp32s3-16mb)")
+    ap.add_argument("-e", "--env", default="",
+                    help="PlatformIO build environment to compare against (default: esp32s3 or esp32s3-16mb)")
     ap.add_argument("--fs", action="store_true",
                     help="require the littlefs on the board to match the local build "
                          "(by default a difference is expected and only reported)")
     args = ap.parse_args()
+
+    is_16mb = args.flash_16mb or ("16mb" in args.env.lower())
+    env_name = args.env or ("esp32s3-16mb" if is_16mb else "esp32s3")
+    build_dir = os.path.join(ROOT, ".pio", "build", env_name)
+    expected_partitions = EXPECTED_PARTITIONS_16MB if is_16mb else EXPECTED_PARTITIONS_8MB
+    fs_off, fs_size = (FS_OFF_16MB, FS_SIZE_16MB) if is_16mb else (FS_OFF_8MB, FS_SIZE_8MB)
 
     port = args.port
     if not port:
@@ -115,7 +134,8 @@ def main() -> int:
     if not port:
         print("  no port - pass --port or set PORT")
         return 2
-    print(f"{DIM}verifying flash on {port}{OFF}\n")
+    layout_tag = "16 MB" if is_16mb else "8 MB"
+    print(f"{DIM}verifying flash on {port} (env {env_name}, {layout_tag} layout){OFF}\n")
 
     # ---- 1. chip identity ---------------------------------------------------------------------
     r = esptool(port, "chip_id")
@@ -140,19 +160,19 @@ def main() -> int:
     # The offsets and the sizes are the layout. The labels are the partition CSV's subtype names
     # and are cosmetic - a difference there is worth noting, not failing over.
     got_layout = [(o, s) for _n, o, s in got]
-    want_layout = [(o, s) for _n, o, s in EXPECTED_PARTITIONS]
-    check(got_layout == want_layout, "partition layout matches docs/Architecture.md",
+    want_layout = [(o, s) for _n, o, s in expected_partitions]
+    check(got_layout == want_layout, f"partition layout matches {layout_tag} docs/Architecture.md",
           f"{len(got)} entries" if got_layout == want_layout else
-          f"expected {[(n, hex(o), hex(s)) for n, o, s in EXPECTED_PARTITIONS]}")
+          f"expected {[(n, hex(o), hex(s)) for n, o, s in expected_partitions]}")
     if got_layout == want_layout:
-        renamed = [(g[0], w[0]) for g, w in zip(got, EXPECTED_PARTITIONS) if g[0] != w[0]]
+        renamed = [(g[0], w[0]) for g, w in zip(got, expected_partitions) if g[0] != w[0]]
         if renamed:
             print(f"        {DIM}labels differ (cosmetic): " +
                   ", ".join(f"{g} != {w}" for g, w in renamed) + f"{OFF}")
 
     # ---- 3. app0 header ----------------------------------------------------------------------
-    fw = os.path.join(BUILD, "firmware.bin")
-    if not check(os.path.exists(fw), "local firmware.bin exists"):
+    fw = os.path.join(build_dir, "firmware.bin")
+    if not check(os.path.exists(fw), f"local {env_name}/firmware.bin exists"):
         return 1
     local = open(fw, "rb").read()
     probe = 512
@@ -198,14 +218,14 @@ def main() -> int:
     # report, not a pass/fail check. With --fs the operator says the image on the board should
     # match the local build, and a mismatch is a failure.
     tmp = "/tmp/sb_verify_fs.bin"
-    if not check(read_flash(port, FS_OFF, FS_SIZE, tmp),
-                 f"read the {FS_SIZE:,} B littlefs partition"):
+    if not check(read_flash(port, fs_off, fs_size, tmp),
+                 f"read the {fs_size:,} B littlefs partition @0x{fs_off:X}"):
         return 1
 
     backfs = open(tmp, "rb").read()
-    fs_img = os.path.join(BUILD, "littlefs.bin")
+    fs_img = os.path.join(build_dir, "littlefs.bin")
     if not os.path.exists(fs_img):
-        fs_img = os.path.join(BUILD, "spiffs.bin")
+        fs_img = os.path.join(build_dir, "spiffs.bin")
     if os.path.exists(fs_img):
         localfs = open(fs_img, "rb").read()
         same = (hashlib.sha256(backfs).hexdigest() ==
@@ -214,7 +234,7 @@ def main() -> int:
             check(True, "littlefs matches the locally built image")
         elif args.fs:
             check(False, "littlefs matches the locally built image",
-                  "the board holds a different filesystem - run: pio run -t uploadfs")
+                  f"the board holds a different filesystem - run: pio run -e {env_name} -t uploadfs")
         else:
             print(f"  {YEL}note{OFF}  littlefs on the board differs from the local build")
             print(f"        {DIM}expected: the board keeps its own ledger, profiles and config,{OFF}")

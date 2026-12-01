@@ -2692,6 +2692,13 @@ button:disabled,
               </select>
             </div>
             <div class="setting-row">
+              <span class="setting-label">Status LED Mode<span class="setting-hint">WS2812 RGB or 3 discrete LEDs</span></span>
+              <select id="selLedMode" class="select-input">
+                <option value="0">WS2812 RGB (DevKit)</option>
+                <option value="1">3-LED Discrete (PCB)</option>
+              </select>
+            </div>
+            <div class="setting-row">
               <span class="setting-label">Grouphead Flush Duration<span class="setting-hint">Auto-rinse shutoff time</span></span>
               <select id="selFlushDuration" class="select-input">
                 <option value="3">3.0 seconds</option>
@@ -8567,6 +8574,7 @@ for (let s = 1; s <= samples; s++) {
         if ($("selSensor")) $("selSensor").value = c.sensor_mpa || "1.2";
         if ($("selMains")) $("selMains").value = c.mains_mode !== undefined ? c.mains_mode : "0";
         if ($("selAds")) $("selAds").value = c.force_ads !== undefined ? c.force_ads : "0";
+        if ($("selLedMode")) $("selLedMode").value = c.ledMode !== undefined ? c.ledMode : "0";
         if ($("selPump")) $("selPump").value = c.pump || "ULKA_EX5";
         if ($("mcu-hostname-input") && c.mcuHostname) $("mcu-hostname-input").value = c.mcuHostname;
       }).catch(()=>{});
@@ -8629,7 +8637,8 @@ for (let s = 1; s <= samples; s++) {
         pump: $("selPump").value,
         sensor_mpa: $("selSensor").value,
         mains_mode: parseInt($("selMains").value),
-        force_ads: parseInt($("selAds").value)
+        force_ads: parseInt($("selAds").value),
+        ledMode: $("selLedMode") ? parseInt($("selLedMode").value) : 0
       };
       if ($("mcu-hostname-input") && $("mcu-hostname-input").offsetParent !== null) {
         const hn = $("mcu-hostname-input").value.trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
