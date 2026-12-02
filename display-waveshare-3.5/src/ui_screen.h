@@ -7,4 +7,6 @@ void createEspressoUi();
 void updateEspressoUiTelemetry(const TelemetryData& data);
 void updateEspressoUiHistory(const HistoryData& data);
 bool historyLedgerVisible();
+void updateEspressoUiControllerScan(const ControllerScanState& scan);
+bool hostModalVisible();
 void resetShotChart();

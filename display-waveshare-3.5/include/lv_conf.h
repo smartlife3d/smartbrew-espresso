@@ -7,7 +7,7 @@
 #define LV_COLOR_16_SWAP 1
 
 #define LV_MEM_CUSTOM 0
-#define LV_MEM_SIZE (64U * 1024U)
+#define LV_MEM_SIZE (96U * 1024U)
 
 #define LV_TICK_CUSTOM 1
 #if LV_TICK_CUSTOM

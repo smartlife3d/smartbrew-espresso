@@ -97,6 +97,13 @@ void loop() {
                 updateEspressoUiHistory(hist);
             }
         }
+
+        if (hostModalVisible()) {
+            ControllerScanState scan;
+            if (getControllerScanSnapshot(scan)) {
+                updateEspressoUiControllerScan(scan);
+            }
+        }
     }
 
     // Core 1 is the sole owner of LVGL: no cross-core lock contention or flush stalls

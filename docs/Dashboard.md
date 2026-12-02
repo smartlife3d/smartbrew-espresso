@@ -225,8 +225,10 @@ TARE, FLUSH and RESET do nothing while the display shows a running shot. The cha
 by **RESET** or by the start of a new shot. Choosing another profile moves the planned curve but
 keeps the measured shot on screen.
 
-The display's **Settings** show its Wi-Fi state, the controller host, flush duration and a SIM
-toggle. **Reset Wifi** clears the display's stored network and restarts it into its own setup
+The display's **Settings** show its Wi-Fi state, the controller host and link status, flush
+duration and a SIM toggle. **Select Host** opens an on-screen controller picker that scans the
+network for SmartBrew controllers and lets you enter a hostname or IP directly without resetting
+Wi-Fi. **Reset Wifi** clears the display's stored network and restarts it into its own setup
 hotspot `SmartBrew-Display-XXXX`; join it and open `http://192.168.4.1/wifi`.
 
 The ledger button lists the controller's stored shots (no curves). See

@@ -113,8 +113,27 @@ void stopSetupPortal();
 void requestStartSetupPortal();
 void requestStopSetupPortal();
 void resetWifiConfig();
+void requestResetWifiConfig();
 bool isInSetupPortal();
 const char* getPortalSsid();
+
+// Controller Host Discovery & Selection
+#define MAX_DISCOVERED_CONTROLLERS 8
+
+struct DiscoveredController {
+    char host[64] = "";
+    char hostname[48] = "";
+    char ip[20] = "";
+    char fw[24] = "";
+};
+
+struct ControllerScanState {
+    bool scanning = false;
+    bool completed = false;
+    uint32_t seq = 0;
+    int count = 0;
+    DiscoveredController items[MAX_DISCOVERED_CONTROLLERS];
+};
 
 // Machine control dispatchers
 bool sendStartBrew();
@@ -134,5 +153,10 @@ float getPlannedProfilePressure(float t);
 // Config getters/setters
 const char* getWifiSsid();
 const char* getControllerIp();
+void getControllerHost(char* out, size_t outSize);
+bool getControllerResolvedIp(char* out, size_t outSize);
+bool requestSetControllerHost(const char* host, const char* resolvedIp = nullptr);
+void requestControllerScan();
+bool getControllerScanSnapshot(ControllerScanState& out);
 bool isWifiConnected();
 void saveNetworkConfig(const char* ssid, const char* pass, const char* mcuHost);

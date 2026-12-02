@@ -59,6 +59,100 @@ static uint32_t last_profile_sync = 0;
 static uint32_t last_wifi_check = 0;
 static uint32_t sta_connect_start = 0;
 
+// Thread-safe host configuration, runtime switching, Wi-Fi reset, and LAN discovery state.
+// Lock ordering rule: s_hostMutex is a leaf lock — never hold it across network I/O, NVS I/O,
+// or while taking s_wsTxMutex / g_telemetryMutex / g_historyMutex.
+static SemaphoreHandle_t s_hostMutex = nullptr;
+static bool s_pendingHostChange = false;
+static char s_pendingHost[64] = "";
+static char s_pendingHostIp[20] = "";
+static volatile bool s_request_wifi_reset = false;
+static volatile bool s_controllerScanRequested = false;
+static ControllerScanState s_scanState;
+static IPAddress s_wsConfiguredIp;
+
+static void ensureHostMutex() {
+    if (s_hostMutex == nullptr) {
+        s_hostMutex = xSemaphoreCreateMutex();
+    }
+}
+
+static bool normalizeControllerHost(const char* raw, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    if (!raw) return false;
+
+    String s(raw);
+    s.trim();
+    if (s.length() == 0) return false;
+
+    auto stripPrefixCI = [&](const char* prefix) {
+        size_t plen = strlen(prefix);
+        if ((size_t)s.length() >= plen && s.substring(0, plen).equalsIgnoreCase(prefix)) {
+            s = s.substring(plen);
+        }
+    };
+    stripPrefixCI("http://");
+    stripPrefixCI("https://");
+    stripPrefixCI("ws://");
+    stripPrefixCI("wss://");
+
+    int cutIdx = s.length();
+    const char* seps = "/?#:";
+    for (int i = 0; seps[i] != '\0'; ++i) {
+        int idx = s.indexOf(seps[i]);
+        if (idx >= 0 && idx < cutIdx) cutIdx = idx;
+    }
+    s = s.substring(0, cutIdx);
+    s.trim();
+    while (s.endsWith(".")) {
+        s.remove(s.length() - 1);
+    }
+    s.toLowerCase();
+
+    if (s.length() == 0 || (size_t)s.length() >= outSize) return false;
+    for (size_t i = 0; i < (size_t)s.length(); ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 32 || c >= 127) return false;
+    }
+
+    strlcpy(out, s.c_str(), outSize);
+    return true;
+}
+
+static bool putNvsStringWithRetry(Preferences& p, const char* key, const char* val) {
+    const char* safeVal = val ? val : "";
+    size_t n = p.putString(key, safeVal);
+    if (safeVal[0] != '\0' && n == 0) {
+        Serial.printf("[NVS] putString('%s') failed - clearing rebuildable profile cache and retrying...\n", key);
+        p.remove("prof_cnt_v2");
+        p.remove("prof_bin_v2");
+        n = p.putString(key, safeVal);
+        if (n == 0) {
+            Serial.printf("[NVS] ERROR: putString('%s') failed after retry!\n", key);
+            return false;
+        }
+    }
+    return true;
+}
+
+static String htmlEscapeAttr(const char* in) {
+    String out;
+    if (!in) return out;
+    for (size_t i = 0; in[i] != '\0'; ++i) {
+        char c = in[i];
+        switch (c) {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default:   out += c; break;
+        }
+    }
+    return out;
+}
+
 // Asynchronous profile selection & simulation mode state (dispatched on Core 0)
 static char s_pendingProfileId[32] = {0};
 static bool s_pendingProfileRequest = false;
@@ -362,6 +456,8 @@ static void sanitizeProfileDisplayName(const char* rawName, const char* fallback
 //      state and the next boot falls back to the built-in presets instead of a half-written cache.
 // The compare is byte-wise. Profiles parsed from the controller are value-initialised, so their
 // padding is zero; where stale bytes differ anyway, the cost is one unnecessary write.
+static constexpr size_t kNvsReserveEntries = 80;
+
 static void saveProfileCacheToPrefs() {
     const size_t blobLen = sizeof(CachedProfile) * (size_t)s_cachedProfileCount;
     prefs.begin("sb_display", false);
@@ -372,6 +468,13 @@ static void saveProfileCacheToPrefs() {
             std::unique_ptr<uint8_t[]> stored(new (std::nothrow) uint8_t[blobLen]);
             if (stored && prefs.getBytes("prof_bin_v2", stored.get(), blobLen) == blobLen &&
                 memcmp(stored.get(), s_cachedProfiles, blobLen) == 0) {
+                nvs_stats_t st{};
+                if (nvs_get_stats(NULL, &st) == ESP_OK && st.free_entries < kNvsReserveEntries) {
+                    prefs.remove("prof_cnt_v2");
+                    prefs.remove("prof_bin_v2");
+                    Serial.printf("[Profiles] Evicted profile cache to preserve NVS headroom (%u free).\n",
+                                  (unsigned)st.free_entries);
+                }
                 prefs.end();
                 return;   // unchanged - nothing to write
             }
@@ -380,6 +483,19 @@ static void saveProfileCacheToPrefs() {
 
     prefs.remove("prof_cnt_v2");
     prefs.remove("prof_bin_v2");
+
+    nvs_stats_t st{};
+    const size_t entriesNeeded = (blobLen + 31) / 32 + 8;
+    if (nvs_get_stats(NULL, &st) == ESP_OK && st.free_entries < entriesNeeded + kNvsReserveEntries) {
+        Serial.printf("[Profiles] Skipping NVS profile cache (%u B needs ~%u entries, %u/%u free, reserve %u) "
+                      "- presets/live sync will be used.\n",
+                      (unsigned)blobLen, (unsigned)entriesNeeded,
+                      (unsigned)st.free_entries, (unsigned)st.total_entries,
+                      (unsigned)kNvsReserveEntries);
+        prefs.end();
+        return;
+    }
+
     bool ok = true;
     if (s_cachedProfileCount > 0) {
         ok = prefs.putBytes("prof_bin_v2", s_cachedProfiles, blobLen) == blobLen;
@@ -387,7 +503,6 @@ static void saveProfileCacheToPrefs() {
     if (ok) {
         prefs.putInt("prof_cnt_v2", s_cachedProfileCount);
     } else {
-        nvs_stats_t st{};
         if (nvs_get_stats(NULL, &st) == ESP_OK) {
             Serial.printf("[Profiles] Could not cache %u B of profiles in NVS (%u of %u entries free) "
                           "- the presets are used after a reboot until the controller is reached.\n",
@@ -414,7 +529,6 @@ static void loadProfileCacheFromPrefs() {
 
     if (!loadedOk || cnt <= 0 || !loaded) {
         loadDefaultProfiles();
-        saveProfileCacheToPrefs();
         return;
     }
 
@@ -423,7 +537,6 @@ static void loadProfileCacheFromPrefs() {
     std::unique_ptr<CachedProfile[]> merged(new (std::nothrow) CachedProfile[MAX_DISPLAY_PROFILES]);
     if (!defaultProfiles || !merged) {
         loadDefaultProfiles();
-        saveProfileCacheToPrefs();
         return;
     }
 
@@ -563,6 +676,9 @@ static void handlePortalRoot() {
                   "<form action='/save' method='POST'>"
                   "<label for='s'>Wi-Fi Network (SSID)</label>";
 
+    char curHost[64] = "smartbrew.local";
+    getControllerHost(curHost, sizeof(curHost));
+
     int n = WiFi.scanComplete();
     if (n > 0) {
         html += "<select onchange='if(this.value){document.getElementById(\"s\").value=this.value;}'>";
@@ -577,20 +693,21 @@ static void handlePortalRoot() {
                 }
                 if (!exists) {
                     seen.push_back(s);
-                    html += "<option value='" + s + "'>" + s + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
+                    String escS = htmlEscapeAttr(s.c_str());
+                    html += "<option value='" + escS + "'>" + escS + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
                 }
             }
         }
         html += "</select>";
-        html += "<input type='text' id='s' name='ssid' required value='" + String(wifi_ssid) + "' placeholder='Or enter SSID manually'>";
+        html += "<input type='text' id='s' name='ssid' required value='" + htmlEscapeAttr(wifi_ssid) + "' placeholder='Or enter SSID manually'>";
     } else {
-        html += "<input type='text' id='s' name='ssid' required value='" + String(wifi_ssid) + "' placeholder='Enter Wi-Fi network name' autofocus>";
+        html += "<input type='text' id='s' name='ssid' required value='" + htmlEscapeAttr(wifi_ssid) + "' placeholder='Enter Wi-Fi network name' autofocus>";
     }
 
     html += "<label for='p'>Wi-Fi Password</label>"
-            "<input type='password' id='p' name='pass' value='" + String(wifi_pass) + "' placeholder='Password (blank if open)'>"
+            "<input type='password' id='p' name='pass' value='" + htmlEscapeAttr(wifi_pass) + "' placeholder='Password (blank if open)'>"
             "<label for='h'>Controller Host / IP</label>"
-            "<input type='text' id='h' name='host' value='" + String(mcu_host) + "' placeholder='smartbrew.local or 192.168.x.x'>"
+            "<input type='text' id='h' name='host' value='" + htmlEscapeAttr(curHost) + "' placeholder='smartbrew.local or 192.168.x.x'>"
             "<button type='submit'>Save & Connect</button>"
             "</form>"
             "<div class='note'>Device will reboot and associate automatically.</div>"
@@ -605,10 +722,14 @@ static void handlePortalSave() {
     String sHost = webServer.arg("host");
     sSsid.trim();
     sPass.trim();
-    sHost.trim();
+
+    char normHost[64] = "smartbrew.local";
+    if (!normalizeControllerHost(sHost.c_str(), normHost, sizeof(normHost))) {
+        strlcpy(normHost, "smartbrew.local", sizeof(normHost));
+    }
 
     if (sSsid.length() > 0) {
-        saveNetworkConfig(sSsid.c_str(), sPass.c_str(), sHost.length() > 0 ? sHost.c_str() : "smartbrew.local");
+        saveNetworkConfig(sSsid.c_str(), sPass.c_str(), normHost);
 
         String html = "<!doctype html><html lang='en'><head>"
                       "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -617,9 +738,9 @@ static void handlePortalSave() {
                       "display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:16px'>"
                       "<div style='background:#111827;border:1px solid #1e293b;border-radius:14px;padding:24px;max-width:360px;box-shadow:0 8px 32px rgba(0,0,0,0.5)'>"
                       "<h2 style='color:#10b981;margin-top:0'>&#10003; Saved!</h2>"
-                      "<p style='font-size:15px;line-height:1.4'>Connecting to <b>" + sSsid + "</b>...</p>"
+                      "<p style='font-size:15px;line-height:1.4'>Connecting to <b>" + htmlEscapeAttr(sSsid.c_str()) + "</b>...</p>"
                       "<p style='color:#94a3b8;font-size:13px'>Display will connect to SmartBrew Controller at <b>" +
-                      (sHost.length() > 0 ? sHost : "smartbrew.local") + "</b>.</p>"
+                      htmlEscapeAttr(normHost) + "</b>.</p>"
                       "</div></body></html>";
         webServer.send(200, "text/html; charset=utf-8", html);
         portal_reboot_at = millis() + 1200;
@@ -659,6 +780,8 @@ void resetWifiConfig() {
     p.begin("sb_display", false);
     p.remove("ssid");
     p.remove("pass");
+    p.remove("mcu_last_ip");
+    p.remove("mcu_last_host");
     p.end();
 
     Preferences p2;
@@ -670,9 +793,21 @@ void resetWifiConfig() {
 
     wifi_ssid[0] = '\0';
     wifi_pass[0] = '\0';
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        mcu_last_ip = IPAddress(0, 0, 0, 0);
+        mcu_last_host[0] = '\0';
+        mcu_ip = IPAddress(0, 0, 0, 0);
+        mcu_ip_resolved = false;
+        xSemaphoreGive(s_hostMutex);
+    }
 
-    WiFi.disconnect(true, true); // Erase credentials from ESP-IDF radio NVS
+    WiFi.disconnect(true, false); // Disconnect without writing to ESP-IDF radio NVS
     delay(100);
+}
+
+void requestResetWifiConfig() {
+    s_request_wifi_reset = true;
 }
 
 static volatile bool s_request_portal_start = false;
@@ -736,6 +871,8 @@ void stopSetupPortal() {
 
     if (strlen(wifi_ssid) > 0) {
         WiFi.begin(wifi_ssid, wifi_pass);
+        sta_connect_start = millis();
+        MDNS.begin("smartbrew-display");
     }
 }
 
@@ -835,13 +972,25 @@ static int parseProfilePhasesFromJson(JsonArray phases, CachedProfile& cp, float
     return stepCnt;
 }
 
+static bool getResolvedMcuIpSafe(IPAddress& outIp) {
+    bool resolved = false;
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        resolved = mcu_ip_resolved;
+        outIp = mcu_ip;
+        xSemaphoreGive(s_hostMutex);
+    }
+    return resolved;
+}
+
 static void fetchProfilesList() {
-    if (WiFi.status() != WL_CONNECTED || !mcu_ip_resolved) return;
+    IPAddress targetIp;
+    if (WiFi.status() != WL_CONNECTED || !getResolvedMcuIpSafe(targetIp)) return;
 
     WiFiClient client;
     HTTPClient http;
     http.setTimeout(1500);
-    String url = "http://" + mcu_ip.toString() + "/api/v1/profiles";
+    String url = "http://" + targetIp.toString() + "/api/v1/profiles";
     if (http.begin(client, url)) {
         int httpCode = http.GET();
         if (httpCode == HTTP_CODE_OK) {
@@ -1039,7 +1188,8 @@ static const char* historyStr(JsonObject o, const char* key, const char* alt, co
 }
 
 static void fetchHistory() {
-    if (WiFi.status() != WL_CONNECTED || !mcu_ip_resolved) {
+    IPAddress targetIp;
+    if (WiFi.status() != WL_CONNECTED || !getResolvedMcuIpSafe(targetIp)) {
         markHistoryFailed();
         return;
     }
@@ -1047,7 +1197,7 @@ static void fetchHistory() {
     WiFiClient client;
     HTTPClient http;
     http.setTimeout(2000);
-    String url = "http://" + mcu_ip.toString() + "/api/v1/history";
+    String url = "http://" + targetIp.toString() + "/api/v1/history";
     if (!http.begin(client, url)) {
         markHistoryFailed();
         return;
@@ -1100,12 +1250,13 @@ static void fetchHistory() {
 }
 
 static void fetchMcuStatus() {
-    if (WiFi.status() != WL_CONNECTED || !mcu_ip_resolved) return;
+    IPAddress targetIp;
+    if (WiFi.status() != WL_CONNECTED || !getResolvedMcuIpSafe(targetIp)) return;
 
     WiFiClient client;
     HTTPClient http;
     http.setTimeout(1000);
-    String url = "http://" + mcu_ip.toString() + "/api/v1/status";
+    String url = "http://" + targetIp.toString() + "/api/v1/status";
     if (http.begin(client, url)) {
         int httpCode = http.GET();
         if (httpCode == HTTP_CODE_OK) {
@@ -1169,15 +1320,20 @@ static void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
             }
             break;
             
-        case WStype_CONNECTED:
+        case WStype_CONNECTED: {
             Serial.printf("[WS] Connected to SmartBrew Controller at %s\n", payload);
-            rememberMcuAddress(mcu_ip);
+            IPAddress connectedIp = s_wsConfiguredIp;
+            if (connectedIp == IPAddress(0, 0, 0, 0)) {
+                getResolvedMcuIpSafe(connectedIp);
+            }
+            rememberMcuAddress(connectedIp);
             if (g_telemetryMutex != nullptr && xSemaphoreTake(g_telemetryMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 g_telemetry.mcu_connected = true;
                 xSemaphoreGive(g_telemetryMutex);
             }
             s_onConnectSyncStep = 1;
             break;
+        }
             
         case WStype_BIN: {
             // Binary telemetry frame. The layout is shared with the controller firmware through
@@ -1314,38 +1470,75 @@ static void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
 }
 
 static void resolveMcuAddress() {
-    IPAddress parsedIp;
-    if (parsedIp.fromString(mcu_host)) {
-        mcu_ip = parsedIp;
-        mcu_ip_resolved = true;
-        Serial.printf("[mDNS] Direct Controller IP specified: %s\n", mcu_ip.toString().c_str());
-        return;
-    }
-
-    String hostname = mcu_host;
-    if (hostname.endsWith(".local")) {
-        hostname = hostname.substring(0, hostname.length() - 6);
-    }
-
-    Serial.printf("[mDNS] Resolving '%s' via mDNS...\n", hostname.c_str());
-    IPAddress resolvedIp = MDNS.queryHost(hostname.c_str(), 1500);
-    if (resolvedIp == IPAddress(0, 0, 0, 0) && hostname.equalsIgnoreCase("smartbrew")) {
-        resolvedIp = MDNS.queryHost("brew-mcu", 1000);
-    }
-    if (resolvedIp != IPAddress(0, 0, 0, 0)) {
-        mcu_ip = resolvedIp;
-        mcu_ip_resolved = true;
-        Serial.printf("[mDNS] Successfully resolved Controller host '%s' -> %s\n", hostname.c_str(), mcu_ip.toString().c_str());
-    } else if (mcu_last_ip != IPAddress(0, 0, 0, 0) && strcasecmp(mcu_last_host, mcu_host) == 0) {
-        mcu_ip = mcu_last_ip;
-        mcu_ip_resolved = true;
-        Serial.printf("[mDNS] Controller host '%s' not found. Using its last known address: %s\n",
-                      hostname.c_str(), mcu_ip.toString().c_str());
+    char targetHost[64] = "";
+    IPAddress lastIp;
+    char lastHost[64] = "";
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        strlcpy(targetHost, mcu_host, sizeof(targetHost));
+        lastIp = mcu_last_ip;
+        strlcpy(lastHost, mcu_last_host, sizeof(lastHost));
+        xSemaphoreGive(s_hostMutex);
     } else {
-        mcu_ip_resolved = false;
-        Serial.printf("[mDNS] Controller host '%s' not found and no earlier address is known - retrying "
-                      "in %u s. Enter the controller's IP in the display setup page if mDNS keeps failing.\n",
-                      hostname.c_str(), (unsigned)(kMcuResolveRetryMs / 1000));
+        strlcpy(targetHost, mcu_host, sizeof(targetHost));
+        lastIp = mcu_last_ip;
+        strlcpy(lastHost, mcu_last_host, sizeof(lastHost));
+    }
+
+    IPAddress resolvedIp;
+    bool isResolved = false;
+
+    IPAddress parsedIp;
+    if (parsedIp.fromString(targetHost)) {
+        resolvedIp = parsedIp;
+        isResolved = true;
+        Serial.printf("[mDNS] Direct Controller IP specified: %s\n", resolvedIp.toString().c_str());
+    } else {
+        String hostname = targetHost;
+        String lowerHost = hostname;
+        lowerHost.toLowerCase();
+        const bool hadLocalSuffix = lowerHost.endsWith(".local");
+        if (hadLocalSuffix) {
+            hostname = hostname.substring(0, hostname.length() - 6);
+        }
+
+        Serial.printf("[mDNS] Resolving '%s' via mDNS...\n", hostname.c_str());
+        resolvedIp = MDNS.queryHost(hostname.c_str(), 1500);
+        if (resolvedIp == IPAddress(0, 0, 0, 0) && hostname.equalsIgnoreCase("smartbrew")) {
+            resolvedIp = MDNS.queryHost("brew-mcu", 1000);
+        }
+        if (resolvedIp == IPAddress(0, 0, 0, 0) && !hadLocalSuffix) {
+            IPAddress dnsIp;
+            if (WiFi.hostByName(targetHost, dnsIp) && dnsIp != IPAddress(0, 0, 0, 0)) {
+                resolvedIp = dnsIp;
+                Serial.printf("[DNS] Resolved '%s' -> %s\n", targetHost, resolvedIp.toString().c_str());
+            }
+        }
+        if (resolvedIp != IPAddress(0, 0, 0, 0)) {
+            isResolved = true;
+            Serial.printf("[mDNS] Successfully resolved Controller host '%s' -> %s\n", hostname.c_str(), resolvedIp.toString().c_str());
+        } else if (lastIp != IPAddress(0, 0, 0, 0) && strcasecmp(lastHost, targetHost) == 0) {
+            resolvedIp = lastIp;
+            isResolved = true;
+            Serial.printf("[mDNS] Controller host '%s' not found. Using its last known address: %s\n",
+                          hostname.c_str(), resolvedIp.toString().c_str());
+        } else {
+            isResolved = false;
+            Serial.printf("[mDNS] Controller host '%s' not found and no earlier address is known - retrying "
+                          "in %u s. Select or enter the host in Settings if mDNS keeps failing.\n",
+                          hostname.c_str(), (unsigned)(kMcuResolveRetryMs / 1000));
+        }
+    }
+
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (strcasecmp(mcu_host, targetHost) == 0) {
+            mcu_ip = resolvedIp;
+            mcu_ip_resolved = isResolved;
+        }
+        xSemaphoreGive(s_hostMutex);
+    } else {
+        mcu_ip = resolvedIp;
+        mcu_ip_resolved = isResolved;
     }
 }
 
@@ -1353,18 +1546,43 @@ static void resolveMcuAddress() {
 // belongs to, so a later mDNS failure can fall back to it. Written only when it changes.
 static void rememberMcuAddress(const IPAddress& ip) {
     if (ip == IPAddress(0, 0, 0, 0)) return;
-    if (ip == mcu_last_ip && strcasecmp(mcu_last_host, mcu_host) == 0) return;
-    mcu_last_ip = ip;
-    strlcpy(mcu_last_host, mcu_host, sizeof(mcu_last_host));
+    char curHost[64] = "";
+    bool unchanged = false;
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        strlcpy(curHost, mcu_host, sizeof(curHost));
+        if (ip == mcu_last_ip && strcasecmp(mcu_last_host, curHost) == 0) {
+            unchanged = true;
+        } else {
+            mcu_last_ip = ip;
+            strlcpy(mcu_last_host, curHost, sizeof(mcu_last_host));
+        }
+        xSemaphoreGive(s_hostMutex);
+    } else {
+        strlcpy(curHost, mcu_host, sizeof(curHost));
+        if (ip == mcu_last_ip && strcasecmp(mcu_last_host, curHost) == 0) {
+            unchanged = true;
+        } else {
+            mcu_last_ip = ip;
+            strlcpy(mcu_last_host, curHost, sizeof(mcu_last_host));
+        }
+    }
+    if (unchanged) return;
+
     prefs.begin("sb_display", false);
-    prefs.putString("mcu_last_ip", ip.toString());
-    prefs.putString("mcu_last_host", mcu_last_host);
+    putNvsStringWithRetry(prefs, "mcu_last_ip", ip.toString().c_str());
+    putNvsStringWithRetry(prefs, "mcu_last_host", curHost);
     prefs.end();
-    Serial.printf("[mDNS] Remembered %s as the address of '%s'\n", ip.toString().c_str(), mcu_last_host);
+    Serial.printf("[mDNS] Remembered %s as the address of '%s'\n", ip.toString().c_str(), curHost);
 }
 
 void initNetworkClient() {
     ensureTelemetryMutex();
+    ensureHostMutex();
+
+    // Credentials are stored in sb_display Preferences; keep ESP-IDF Wi-Fi config in RAM so
+    // WiFi.begin()/disconnect() never fail on a tight NVS partition.
+    WiFi.persistent(false);
 
     prefs.begin("sb_display", false);
     String sSsid = prefs.getString("ssid", "");
@@ -1375,6 +1593,23 @@ void initNetworkClient() {
     String sActiveProf = prefs.getString("active_prof", "classic_9bar");
     bool simMode = prefs.getBool("sim_mode", false);
     prefs.end();
+
+    nvs_stats_t nvsSt{};
+    if (nvs_get_stats(NULL, &nvsSt) == ESP_OK) {
+        Serial.printf("[NVS] Boot stats: %u/%u entries free\n",
+                      (unsigned)nvsSt.free_entries, (unsigned)nvsSt.total_entries);
+        if (nvsSt.free_entries < kNvsReserveEntries) {
+            prefs.begin("sb_display", false);
+            prefs.remove("prof_cnt_v2");
+            prefs.remove("prof_bin_v2");
+            prefs.end();
+            nvs_stats_t afterSt{};
+            if (nvs_get_stats(NULL, &afterSt) == ESP_OK) {
+                Serial.printf("[NVS] Evicted profile cache for headroom: %u/%u entries free\n",
+                              (unsigned)afterSt.free_entries, (unsigned)afterSt.total_entries);
+            }
+        }
+    }
 
     if (sSsid.length() == 0) {
         Preferences sbPrefs;
@@ -1389,17 +1624,30 @@ void initNetworkClient() {
         strlcpy(wifi_pass, sPass.c_str(), sizeof(wifi_pass));
     }
     if (sHost.length() > 0) {
+        char normHost[64] = "";
         if (sHost.equalsIgnoreCase("brew-mcu.local") || sHost.equalsIgnoreCase("brew-mcu")) {
             sHost = "smartbrew.local";
             prefs.begin("sb_display", false);
-            prefs.putString("mcu_host", sHost);
+            putNvsStringWithRetry(prefs, "mcu_host", sHost.c_str());
             prefs.end();
+        } else if (normalizeControllerHost(sHost.c_str(), normHost, sizeof(normHost))) {
+            sHost = normHost;
         }
         strlcpy(mcu_host, sHost.c_str(), sizeof(mcu_host));
     }
     if (sLastIp.length() > 0 && mcu_last_ip.fromString(sLastIp)) {
-        strlcpy(mcu_last_host, sLastHost.c_str(), sizeof(mcu_last_host));
+        char normLastHost[64] = "";
+        if (normalizeControllerHost(sLastHost.c_str(), normLastHost, sizeof(normLastHost))) {
+            strlcpy(mcu_last_host, normLastHost, sizeof(mcu_last_host));
+        } else {
+            strlcpy(mcu_last_host, sLastHost.c_str(), sizeof(mcu_last_host));
+        }
     }
+
+    Serial.printf("[Config] Controller host: '%s' (last_ip=%s for '%s')\n",
+                  mcu_host,
+                  mcu_last_ip != IPAddress(0, 0, 0, 0) ? mcu_last_ip.toString().c_str() : "none",
+                  mcu_last_host[0] ? mcu_last_host : "none");
 
     // Set simulation mode initial state
     g_telemetry.simulation_mode = simMode;
@@ -1421,13 +1669,201 @@ void initNetworkClient() {
     }
 }
 
+static void pumpWebSocketLoop() {
+    if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        webSocket.loop();
+        xSemaphoreGive(s_wsTxMutex);
+    } else {
+        webSocket.loop();
+    }
+}
+
+static void runControllerScan() {
+    ControllerScanState next{};
+    next.scanning = false;
+    next.completed = true;
+
+    if (WiFi.status() != WL_CONNECTED) {
+        ensureHostMutex();
+        if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            next.seq = s_scanState.seq + 1;
+            s_scanState = next;
+            xSemaphoreGive(s_hostMutex);
+        }
+        return;
+    }
+
+    static constexpr int kMaxCandidates = 12;
+    IPAddress candidates[kMaxCandidates];
+    int candCount = 0;
+    const IPAddress selfIp = WiFi.localIP();
+
+    auto addCandidate = [&](const IPAddress& ip) {
+        if (ip == IPAddress(0, 0, 0, 0) || ip == selfIp) return;
+        for (int i = 0; i < candCount; ++i) {
+            if (candidates[i] == ip) return;
+        }
+        if (candCount < kMaxCandidates) {
+            candidates[candCount++] = ip;
+        }
+    };
+
+    // 1. Query _ws._tcp (advertised by SmartBrew controllers on port 80)
+    int nWs = MDNS.queryService("ws", "tcp");
+    for (int i = 0; i < nWs; ++i) {
+        if (MDNS.port(i) == 80) {
+            addCandidate(MDNS.address(i));
+        }
+    }
+    pumpWebSocketLoop();
+
+    // 2. Query _http._tcp (prefer SmartBrew-like entries first, then remaining port-80 entries)
+    int nHttp = MDNS.queryService("http", "tcp");
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < nHttp; ++i) {
+            if (MDNS.port(i) != 80) continue;
+            String inst = MDNS.instanceName(i);
+            String host = MDNS.hostname(i);
+            String comb = inst + " " + host;
+            comb.toLowerCase();
+            bool looksSmartBrew = MDNS.hasTxt(i, "name") ||
+                                  comb.indexOf("smartbrew") >= 0 ||
+                                  comb.indexOf("brew") >= 0 ||
+                                  comb.indexOf("espresso") >= 0;
+            if ((pass == 0 && looksSmartBrew) || (pass == 1 && !looksSmartBrew)) {
+                addCandidate(MDNS.address(i));
+            }
+        }
+    }
+    pumpWebSocketLoop();
+
+    // 3. Add current resolved IP, last remembered IP, smartbrew.local, and active .local host
+    IPAddress curIp, lastIp;
+    char curHost[64] = "";
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (mcu_ip_resolved) curIp = mcu_ip;
+        lastIp = mcu_last_ip;
+        strlcpy(curHost, mcu_host, sizeof(curHost));
+        xSemaphoreGive(s_hostMutex);
+    }
+    addCandidate(curIp);
+    addCandidate(lastIp);
+
+    IPAddress sbIp = MDNS.queryHost("smartbrew", 800);
+    addCandidate(sbIp);
+    pumpWebSocketLoop();
+
+    String curHostStr = curHost;
+    String curLower = curHostStr;
+    curLower.toLowerCase();
+    if (curLower.endsWith(".local")) {
+        String base = curHostStr.substring(0, curHostStr.length() - 6);
+        if (!base.equalsIgnoreCase("smartbrew") && base.length() > 0) {
+            IPAddress customIp = MDNS.queryHost(base.c_str(), 800);
+            addCandidate(customIp);
+            pumpWebSocketLoop();
+        }
+    }
+
+    // Probe each candidate via GET /api/v1/status
+    JsonDocument filter;
+    filter["fw"] = true;
+    filter["hostname"] = true;
+    filter["mcu_name"] = true;
+
+    for (int i = 0; i < candCount && next.count < MAX_DISCOVERED_CONTROLLERS; ++i) {
+        WiFiClient client;
+        HTTPClient http;
+        http.setConnectTimeout(450);
+        http.setTimeout(700);
+        String ipStr = candidates[i].toString();
+        String url = "http://" + ipStr + "/api/v1/status";
+        if (http.begin(client, url)) {
+            int code = http.GET();
+            if (code == HTTP_CODE_OK) {
+                String payload = http.getString();
+                JsonDocument doc;
+                DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+                if (!err && !doc["fw"].isNull()) {
+                    DiscoveredController& item = next.items[next.count++];
+                    strlcpy(item.ip, ipStr.c_str(), sizeof(item.ip));
+                    const char* fw = doc["fw"] | "";
+                    strlcpy(item.fw, fw, sizeof(item.fw));
+                    const char* hn = doc["hostname"] | (doc["mcu_name"] | "");
+                    strlcpy(item.hostname, hn, sizeof(item.hostname));
+                }
+            }
+            http.end();
+        }
+        pumpWebSocketLoop();
+    }
+
+    // Disambiguate hostnames: use <hostname>.local if non-empty & unique, otherwise IP
+    for (int i = 0; i < next.count; ++i) {
+        bool dup = false;
+        if (next.items[i].hostname[0] != '\0') {
+            for (int j = 0; j < next.count; ++j) {
+                if (i != j && strcasecmp(next.items[i].hostname, next.items[j].hostname) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (next.items[i].hostname[0] != '\0' && !dup) {
+            char candHost[64] = "";
+            String hStr = String(next.items[i].hostname);
+            if (!hStr.endsWith(".local")) hStr += ".local";
+            if (normalizeControllerHost(hStr.c_str(), candHost, sizeof(candHost))) {
+                strlcpy(next.items[i].host, candHost, sizeof(next.items[i].host));
+            } else {
+                strlcpy(next.items[i].host, next.items[i].ip, sizeof(next.items[i].host));
+            }
+        } else {
+            strlcpy(next.items[i].host, next.items[i].ip, sizeof(next.items[i].host));
+        }
+    }
+
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        next.seq = s_scanState.seq + 1;
+        s_scanState = next;
+        xSemaphoreGive(s_hostMutex);
+    }
+    Serial.printf("[Scan] Found %d SmartBrew controller(s) on LAN.\n", next.count);
+}
+
 void updateNetworkLoop() {
     uint32_t now = millis();
+
+    // Check asynchronous Wi-Fi reset request from UI touch thread
+    if (s_request_wifi_reset) {
+        s_request_wifi_reset = false;
+        if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+            xSemaphoreGive(s_wsTxMutex);
+        } else {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+        }
+        resetWifiConfig();
+        delay(200);
+        ESP.restart();
+        return;
+    }
 
     // Check asynchronous portal requests from UI touch thread
     if (s_request_portal_start) {
         s_request_portal_start = false;
-        webSocket.disconnect();
+        if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+            xSemaphoreGive(s_wsTxMutex);
+        } else {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+        }
         startSetupPortal();
         return;
     }
@@ -1447,29 +1883,150 @@ void updateNetworkLoop() {
         return;
     }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        // Unresolved: retry every few seconds (each attempt blocks for up to 2.5 s of mDNS queries).
-        // Resolved but disconnected: look the name up again every 60 s, in case the address moved.
-        const bool retryUnresolved = !mcu_ip_resolved &&
-            (last_mdns_attempt == 0 || now - last_mdns_attempt > kMcuResolveRetryMs);
-        if (retryUnresolved || (mcu_ip_resolved && now - last_mdns_attempt > 60000 && !isMcuConnectedSafe())) {
-            last_mdns_attempt = now;
-            resolveMcuAddress();
+    // Handle runtime Controller host change queued from UI thread
+    bool hasPendingHost = false;
+    char newHost[64] = "";
+    char newIpStr[20] = "";
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (s_pendingHostChange) {
+            hasPendingHost = true;
+            s_pendingHostChange = false;
+            strlcpy(newHost, s_pendingHost, sizeof(newHost));
+            strlcpy(newIpStr, s_pendingHostIp, sizeof(newIpStr));
+        }
+        xSemaphoreGive(s_hostMutex);
+    }
 
-            if (mcu_ip_resolved) {
-                Serial.printf("[WS] Configuring WebSocket to %s:80/ws\n", mcu_ip.toString().c_str());
-                webSocket.begin(mcu_ip.toString().c_str(), 80, "/ws");
+    if (hasPendingHost) {
+        if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+            xSemaphoreGive(s_wsTxMutex);
+        } else {
+            webSocket.disconnect();
+            s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+        }
+
+        ensureTelemetryMutex();
+        if (g_telemetryMutex != nullptr && xSemaphoreTake(g_telemetryMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            g_telemetry.mcu_connected = false;
+            xSemaphoreGive(g_telemetryMutex);
+        }
+        ensureHistoryMutex();
+        if (g_historyMutex != nullptr && xSemaphoreTake(g_historyMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            g_history.valid = false;
+            g_history.failed = false;
+            g_history.count = 0;
+            xSemaphoreGive(g_historyMutex);
+        }
+
+        IPAddress parsedNewIp;
+        const bool hasValidNewIp = (newIpStr[0] != '\0' && parsedNewIp.fromString(newIpStr));
+
+        prefs.begin("sb_display", false);
+        putNvsStringWithRetry(prefs, "mcu_host", newHost);
+        if (hasValidNewIp) {
+            putNvsStringWithRetry(prefs, "mcu_last_ip", parsedNewIp.toString().c_str());
+            putNvsStringWithRetry(prefs, "mcu_last_host", newHost);
+        } else {
+            prefs.remove("mcu_last_ip");
+            prefs.remove("mcu_last_host");
+        }
+        prefs.end();
+
+        if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            strlcpy(mcu_host, newHost, sizeof(mcu_host));
+            if (hasValidNewIp) {
+                mcu_last_ip = parsedNewIp;
+                strlcpy(mcu_last_host, newHost, sizeof(mcu_last_host));
+                mcu_ip = parsedNewIp;
+                mcu_ip_resolved = true;
+            } else {
+                mcu_last_ip = IPAddress(0, 0, 0, 0);
+                mcu_last_host[0] = '\0';
+                mcu_ip = IPAddress(0, 0, 0, 0);
+                mcu_ip_resolved = false;
+            }
+            xSemaphoreGive(s_hostMutex);
+        }
+
+        last_mdns_attempt = 0;
+        s_onConnectSyncStep = 0;
+        last_profile_sync = 0;
+        Serial.printf("[Config] Switched Controller host to '%s'%s%s\n",
+                      newHost,
+                      hasValidNewIp ? " at " : "",
+                      hasValidNewIp ? parsedNewIp.toString().c_str() : "");
+
+        if (WiFi.status() == WL_CONNECTED && hasValidNewIp) {
+            last_mdns_attempt = now;
+            Serial.printf("[WS] Configuring WebSocket to %s:80/ws\n", parsedNewIp.toString().c_str());
+            if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                webSocket.begin(parsedNewIp.toString().c_str(), 80, "/ws");
                 webSocket.setExtraHeaders();
                 webSocket.onEvent(webSocketEvent);
                 webSocket.setReconnectInterval(3000);
+                s_wsConfiguredIp = parsedNewIp;
+                xSemaphoreGive(s_wsTxMutex);
+            } else {
+                webSocket.begin(parsedNewIp.toString().c_str(), 80, "/ws");
+                webSocket.setExtraHeaders();
+                webSocket.onEvent(webSocketEvent);
+                webSocket.setReconnectInterval(3000);
+                s_wsConfiguredIp = parsedNewIp;
+            }
+        }
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        IPAddress snapIp;
+        const bool snapResolved = getResolvedMcuIpSafe(snapIp);
+
+        // Unresolved: retry every few seconds (each attempt blocks for up to 2.5 s of mDNS queries).
+        // Resolved but disconnected: look the name up again every 60 s, in case the address moved.
+        const bool retryUnresolved = !snapResolved &&
+            (last_mdns_attempt == 0 || now - last_mdns_attempt > kMcuResolveRetryMs);
+        if (retryUnresolved || (snapResolved && now - last_mdns_attempt > 60000 && !isMcuConnectedSafe())) {
+            last_mdns_attempt = now;
+            resolveMcuAddress();
+
+            IPAddress curIp;
+            if (getResolvedMcuIpSafe(curIp)) {
+                if (curIp != s_wsConfiguredIp || !isMcuConnectedSafe()) {
+                    Serial.printf("[WS] Configuring WebSocket to %s:80/ws\n", curIp.toString().c_str());
+                    if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        webSocket.begin(curIp.toString().c_str(), 80, "/ws");
+                        webSocket.setExtraHeaders();
+                        webSocket.onEvent(webSocketEvent);
+                        webSocket.setReconnectInterval(3000);
+                        s_wsConfiguredIp = curIp;
+                        xSemaphoreGive(s_wsTxMutex);
+                    } else {
+                        webSocket.begin(curIp.toString().c_str(), 80, "/ws");
+                        webSocket.setExtraHeaders();
+                        webSocket.onEvent(webSocketEvent);
+                        webSocket.setReconnectInterval(3000);
+                        s_wsConfiguredIp = curIp;
+                    }
+                }
+            } else if (s_wsConfiguredIp != IPAddress(0, 0, 0, 0)) {
+                if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    webSocket.disconnect();
+                    s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+                    xSemaphoreGive(s_wsTxMutex);
+                } else {
+                    webSocket.disconnect();
+                    s_wsConfiguredIp = IPAddress(0, 0, 0, 0);
+                }
             }
         }
 
-        if (s_wsTxMutex != nullptr && xSemaphoreTake(s_wsTxMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            webSocket.loop();
-            xSemaphoreGive(s_wsTxMutex);
-        } else {
-            webSocket.loop();
+        pumpWebSocketLoop();
+
+        if (s_controllerScanRequested && !isBrewActiveSafe()) {
+            s_controllerScanRequested = false;
+            runControllerScan();
         }
 
         // Staggered post-connect HTTP sync: one request per loop iteration so webSocket.loop() is pumped between fetches
@@ -1499,7 +2056,7 @@ void updateNetworkLoop() {
             }
             if (profIdToSend[0]) {
                 prefs.begin("sb_display", false);
-                prefs.putString("active_prof", profIdToSend);
+                putNvsStringWithRetry(prefs, "active_prof", profIdToSend);
                 prefs.end();
                 sendSelectProfile(profIdToSend);
             }
@@ -1523,11 +2080,12 @@ void updateNetworkLoop() {
                 snprintf(wsCmd, sizeof(wsCmd), "{\"cmd\":\"SIM\",\"on\":%s}", simVal ? "true" : "false");
                 safeWsSendTXT(wsCmd);
             }
-            if (mcu_ip_resolved && WiFi.status() == WL_CONNECTED) {
+            IPAddress targetIp;
+            if (getResolvedMcuIpSafe(targetIp) && WiFi.status() == WL_CONNECTED) {
                 WiFiClient client;
                 HTTPClient http;
                 http.setTimeout(1000);
-                String url = "http://" + mcu_ip.toString() + "/api/v1/bench/sim?on=" + (simVal ? "1" : "0");
+                String url = "http://" + targetIp.toString() + "/api/v1/bench/sim?on=" + (simVal ? "1" : "0");
                 if (http.begin(client, url)) {
                     http.addHeader("Content-Type", "application/x-www-form-urlencoded");
                     http.POST(simVal ? "on=1" : "on=0");
@@ -1621,7 +2179,8 @@ bool sendTare() {
 }
 
 bool sendSelectProfile(const char* id) {
-    if (!mcu_ip_resolved || WiFi.status() != WL_CONNECTED) return false;
+    IPAddress targetIp;
+    if (!getResolvedMcuIpSafe(targetIp) || WiFi.status() != WL_CONNECTED) return false;
 
     // 1. Send via WebSocket if connected (instantaneous zero-HTTP-overhead)
     if (webSocket.isConnected()) {
@@ -1634,7 +2193,7 @@ bool sendSelectProfile(const char* id) {
     WiFiClient client;
     HTTPClient http;
     http.setTimeout(1000);
-    String url = "http://" + mcu_ip.toString() + "/api/v1/profiles/active?id=" + String(id);
+    String url = "http://" + targetIp.toString() + "/api/v1/profiles/active?id=" + String(id);
     if (http.begin(client, url)) {
         http.addHeader("Content-Type", "application/x-www-form-urlencoded");
         String postBody = "id=" + String(id);
@@ -1733,14 +2292,92 @@ const char* getWifiSsid() {
     return wifi_ssid;
 }
 
-static char mcu_ip_str[32] = {0};
+static char mcu_ip_str[64] = {0};
+
+void getControllerHost(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        strlcpy(out, mcu_host, outSize);
+        xSemaphoreGive(s_hostMutex);
+    } else {
+        strlcpy(out, mcu_host, outSize);
+    }
+}
+
+bool getControllerResolvedIp(char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    IPAddress ip;
+    if (getResolvedMcuIpSafe(ip)) {
+        snprintf(out, outSize, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        return true;
+    }
+    return false;
+}
 
 const char* getControllerIp() {
-    if (mcu_ip_resolved) {
-        snprintf(mcu_ip_str, sizeof(mcu_ip_str), "%u.%u.%u.%u", mcu_ip[0], mcu_ip[1], mcu_ip[2], mcu_ip[3]);
+    if (getControllerResolvedIp(mcu_ip_str, sizeof(mcu_ip_str))) {
         return mcu_ip_str;
     }
-    return mcu_host;
+    getControllerHost(mcu_ip_str, sizeof(mcu_ip_str));
+    return mcu_ip_str;
+}
+
+bool requestSetControllerHost(const char* host, const char* resolvedIp) {
+    char normHost[64] = "";
+    if (!normalizeControllerHost(host, normHost, sizeof(normHost))) {
+        return false;
+    }
+
+    IPAddress parsedIp;
+    bool hasIp = false;
+    if (resolvedIp && resolvedIp[0] != '\0') {
+        String ipTrim(resolvedIp);
+        ipTrim.trim();
+        if (parsedIp.fromString(ipTrim) && parsedIp != IPAddress(0, 0, 0, 0)) {
+            hasIp = true;
+        }
+    }
+
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        strlcpy(mcu_host, normHost, sizeof(mcu_host));
+        strlcpy(s_pendingHost, normHost, sizeof(s_pendingHost));
+        if (hasIp) {
+            strlcpy(s_pendingHostIp, parsedIp.toString().c_str(), sizeof(s_pendingHostIp));
+            mcu_ip = parsedIp;
+            mcu_ip_resolved = true;
+        } else {
+            s_pendingHostIp[0] = '\0';
+            mcu_ip = IPAddress(0, 0, 0, 0);
+            mcu_ip_resolved = false;
+        }
+        s_pendingHostChange = true;
+        xSemaphoreGive(s_hostMutex);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void requestControllerScan() {
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        s_scanState.scanning = true;
+        s_scanState.seq++;
+        xSemaphoreGive(s_hostMutex);
+    }
+    s_controllerScanRequested = true;
+}
+
+bool getControllerScanSnapshot(ControllerScanState& out) {
+    ensureHostMutex();
+    if (s_hostMutex == nullptr) return false;
+    if (xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(20)) != pdTRUE) return false;
+    out = s_scanState;
+    xSemaphoreGive(s_hostMutex);
+    return true;
 }
 
 bool isWifiConnected() {
@@ -1748,18 +2385,55 @@ bool isWifiConnected() {
 }
 
 void saveNetworkConfig(const char* ssid, const char* pass, const char* host) {
+    char normHost[64] = "";
+    bool hasHost = false;
+    if (host != nullptr) {
+        if (!normalizeControllerHost(host, normHost, sizeof(normHost))) {
+            strlcpy(normHost, "smartbrew.local", sizeof(normHost));
+        }
+        hasHost = true;
+    }
+
     prefs.begin("sb_display", false);
-    if (ssid) prefs.putString("ssid", ssid);
-    if (pass) prefs.putString("pass", pass);
-    if (host) prefs.putString("mcu_host", host);
+    if (ssid) putNvsStringWithRetry(prefs, "ssid", ssid);
+    if (pass) putNvsStringWithRetry(prefs, "pass", pass);
+    if (hasHost) {
+        putNvsStringWithRetry(prefs, "mcu_host", normHost);
+        prefs.remove("mcu_last_ip");
+        prefs.remove("mcu_last_host");
+    }
+    String verifyHost = prefs.getString("mcu_host", "");
     prefs.end();
 
     if (ssid) strlcpy(wifi_ssid, ssid, sizeof(wifi_ssid));
     if (pass) strlcpy(wifi_pass, pass, sizeof(wifi_pass));
-    if (host) strlcpy(mcu_host, host, sizeof(mcu_host));
 
-    mcu_ip_resolved = false;
-    WiFi.disconnect();
-    WiFi.begin(wifi_ssid, wifi_pass);
-    sta_connect_start = millis();
+    ensureHostMutex();
+    if (s_hostMutex != nullptr && xSemaphoreTake(s_hostMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (hasHost) {
+            strlcpy(mcu_host, normHost, sizeof(mcu_host));
+            mcu_last_ip = IPAddress(0, 0, 0, 0);
+            mcu_last_host[0] = '\0';
+        }
+        mcu_ip = IPAddress(0, 0, 0, 0);
+        mcu_ip_resolved = false;
+        xSemaphoreGive(s_hostMutex);
+    } else {
+        if (hasHost) {
+            strlcpy(mcu_host, normHost, sizeof(mcu_host));
+            mcu_last_ip = IPAddress(0, 0, 0, 0);
+            mcu_last_host[0] = '\0';
+        }
+        mcu_ip = IPAddress(0, 0, 0, 0);
+        mcu_ip_resolved = false;
+    }
+
+    Serial.printf("[Config] Saved network config (ssid='%s', host='%s', nvs='%s')\n",
+                  wifi_ssid, mcu_host, verifyHost.c_str());
+
+    if (!in_portal_mode) {
+        WiFi.disconnect();
+        WiFi.begin(wifi_ssid, wifi_pass);
+        sta_connect_start = millis();
+    }
 }

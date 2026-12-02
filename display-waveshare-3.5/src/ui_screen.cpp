@@ -73,9 +73,21 @@ static lv_obj_t* lbl_portal_ssid    = nullptr;
 static lv_obj_t* settings_modal     = nullptr;
 static lv_obj_t* lbl_set_wifi_status= nullptr;
 static lv_obj_t* lbl_set_mcu_ip     = nullptr;
+static lv_obj_t* lbl_set_mcu_status = nullptr;
+static lv_obj_t* btn_select_host    = nullptr;
 static lv_obj_t* dd_flush_dur       = nullptr;
 static lv_obj_t* btn_reset_wifi     = nullptr;
 static lv_obj_t* lbl_reset_wifi_btn = nullptr;
+
+static lv_obj_t* host_modal           = nullptr;
+static lv_obj_t* ta_host_input        = nullptr;
+static lv_obj_t* btn_host_connect     = nullptr;
+static lv_obj_t* btn_host_scan        = nullptr;
+static lv_obj_t* lbl_host_scan_btn    = nullptr;
+static lv_obj_t* lbl_host_scan_status = nullptr;
+static lv_obj_t* host_list            = nullptr;
+static lv_obj_t* kb_host              = nullptr;
+static ControllerScanState s_ui_scan_cache;
 
 static lv_obj_t* history_modal      = nullptr;
 static lv_obj_t* lbl_history_body   = nullptr;
@@ -540,18 +552,194 @@ static void btn_toggle_sim_cb(lv_event_t* e) {
     }
 }
 
+static void refreshSettingsModalLabels(bool mcuConnected) {
+    static char lastWifiTxt[80] = "";
+    static char lastHostTxt[84] = "";
+    static char lastStatusTxt[64] = "";
+    static uint32_t lastStatusColor = 0;
+
+    if (lbl_set_wifi_status) {
+        char wBuf[80];
+        if (isWifiConnected()) {
+            snprintf(wBuf, sizeof(wBuf), "Wi-Fi: %s (Connected)", getWifiSsid());
+        } else {
+            snprintf(wBuf, sizeof(wBuf), "Wi-Fi: Not Connected");
+        }
+        if (strcmp(wBuf, lastWifiTxt) != 0) {
+            strlcpy(lastWifiTxt, wBuf, sizeof(lastWifiTxt));
+            lv_label_set_text(lbl_set_wifi_status, wBuf);
+        }
+    }
+
+    char curHost[64] = "";
+    getControllerHost(curHost, sizeof(curHost));
+    if (lbl_set_mcu_ip) {
+        char hBuf[84];
+        snprintf(hBuf, sizeof(hBuf), "Host: %s", curHost[0] ? curHost : "smartbrew.local");
+        if (strcmp(hBuf, lastHostTxt) != 0) {
+            strlcpy(lastHostTxt, hBuf, sizeof(lastHostTxt));
+            lv_label_set_text(lbl_set_mcu_ip, hBuf);
+        }
+    }
+
+    if (lbl_set_mcu_status) {
+        char ipBuf[24] = "";
+        bool hasIp = getControllerResolvedIp(ipBuf, sizeof(ipBuf));
+        char sBuf[64];
+        uint32_t col = 0x94a3b8;
+
+        if (!isWifiConnected()) {
+            snprintf(sBuf, sizeof(sBuf), "Waiting for Wi-Fi");
+            col = 0x94a3b8;
+        } else if (mcuConnected) {
+            if (hasIp) {
+                snprintf(sBuf, sizeof(sBuf), "Connected  |  %s", ipBuf);
+            } else {
+                snprintf(sBuf, sizeof(sBuf), "Connected");
+            }
+            col = 0x10b981;
+        } else if (hasIp) {
+            snprintf(sBuf, sizeof(sBuf), "Connecting  |  %s", ipBuf);
+            col = 0xf59e0b;
+        } else {
+            snprintf(sBuf, sizeof(sBuf), "Searching for host...");
+            col = 0xf59e0b;
+        }
+
+        if (strcmp(sBuf, lastStatusTxt) != 0) {
+            strlcpy(lastStatusTxt, sBuf, sizeof(lastStatusTxt));
+            lv_label_set_text(lbl_set_mcu_status, sBuf);
+        }
+        if (col != lastStatusColor) {
+            lastStatusColor = col;
+            lv_obj_set_style_text_color(lbl_set_mcu_status, lv_color_hex(col), 0);
+        }
+    }
+}
+
+static void showHostKeyboard(bool show) {
+    if (!kb_host || !host_list || !lbl_host_scan_status) return;
+    if (show) {
+        lv_obj_add_flag(lbl_host_scan_status, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(host_list, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(kb_host, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(kb_host);
+    } else {
+        lv_obj_add_flag(kb_host, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(lbl_host_scan_status, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(host_list, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void closeHostModalToSettings() {
+    showHostKeyboard(false);
+    if (host_modal) lv_obj_add_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+    if (settings_modal) {
+        refreshSettingsModalLabels(last_mcu_conn);
+        lv_obj_clear_flag(settings_modal, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(settings_modal);
+    }
+}
+
+static void applyManualHostInput() {
+    if (!ta_host_input) return;
+    const char* txt = lv_textarea_get_text(ta_host_input);
+    if (requestSetControllerHost(txt)) {
+        closeHostModalToSettings();
+    } else if (lbl_host_scan_status) {
+        showHostKeyboard(false);
+        lv_label_set_text(lbl_host_scan_status, "Enter a valid hostname or IP address.");
+        lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0xf43f5e), 0);
+    }
+}
+
+static void btn_select_host_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED && host_modal) {
+        char curHost[64] = "";
+        getControllerHost(curHost, sizeof(curHost));
+        if (ta_host_input) {
+            lv_textarea_set_text(ta_host_input, curHost);
+        }
+        showHostKeyboard(false);
+        if (settings_modal) lv_obj_add_flag(settings_modal, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(host_modal);
+
+        if (isWifiConnected()) {
+            requestControllerScan();
+            ControllerScanState snap;
+            if (getControllerScanSnapshot(snap)) {
+                updateEspressoUiControllerScan(snap);
+            }
+        } else if (lbl_host_scan_status) {
+            lv_label_set_text(lbl_host_scan_status, "Connect Wi-Fi to scan, or enter host/IP above.");
+            lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0x94a3b8), 0);
+        }
+    }
+}
+
+static void btn_host_back_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        closeHostModalToSettings();
+    }
+}
+
+static void btn_host_scan_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        showHostKeyboard(false);
+        if (isWifiConnected()) {
+            requestControllerScan();
+            ControllerScanState snap;
+            if (getControllerScanSnapshot(snap)) {
+                updateEspressoUiControllerScan(snap);
+            }
+        } else if (lbl_host_scan_status) {
+            lv_label_set_text(lbl_host_scan_status, "Wi-Fi is not connected.");
+            lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0xf43f5e), 0);
+        }
+    }
+}
+
+static void btn_host_connect_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        applyManualHostInput();
+    }
+}
+
+static void ta_host_event_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_FOCUSED || code == LV_EVENT_CLICKED) {
+        showHostKeyboard(true);
+    }
+}
+
+static void kb_host_event_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY) {
+        applyManualHostInput();
+    } else if (code == LV_EVENT_CANCEL) {
+        showHostKeyboard(false);
+    }
+}
+
+static void host_item_click_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        int idx = (int)(intptr_t)lv_event_get_user_data(e);
+        if (idx >= 0 && idx < s_ui_scan_cache.count) {
+            const DiscoveredController& item = s_ui_scan_cache.items[idx];
+            if (requestSetControllerHost(item.host, item.ip)) {
+                closeHostModalToSettings();
+            }
+        }
+    }
+}
+
 static void btn_settings_event_cb(lv_event_t* e) {
     if (lv_event_get_code(e) == LV_EVENT_CLICKED && settings_modal) {
         if (lv_obj_has_flag(settings_modal, LV_OBJ_FLAG_HIDDEN)) {
-            if (lbl_set_wifi_status) {
-                if (isWifiConnected()) {
-                    char wBuf[64];
-                    snprintf(wBuf, sizeof(wBuf), "Wi-Fi: %s (Connected)", getWifiSsid());
-                    lv_label_set_text(lbl_set_wifi_status, wBuf);
-                } else {
-                    lv_label_set_text(lbl_set_wifi_status, "Wi-Fi: Not Connected");
-                }
-            }
+            if (host_modal) lv_obj_add_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+            showHostKeyboard(false);
+            refreshSettingsModalLabels(last_mcu_conn);
             lv_obj_clear_flag(settings_modal, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(settings_modal);
         } else {
@@ -563,6 +751,8 @@ static void btn_settings_event_cb(lv_event_t* e) {
 static void btn_close_settings_cb(lv_event_t* e) {
     if (lv_event_get_code(e) == LV_EVENT_CLICKED && settings_modal) {
         lv_obj_add_flag(settings_modal, LV_OBJ_FLAG_HIDDEN);
+        if (host_modal) lv_obj_add_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+        showHostKeyboard(false);
     }
 }
 
@@ -577,10 +767,8 @@ static void btn_reset_wifi_cb(lv_event_t* e) {
         if (lbl_set_wifi_status) {
             lv_label_set_text(lbl_set_wifi_status, "Wi-Fi: Resetting Credentials...");
         }
-        Serial.println("[System] Reset Wifi clicked - clearing stored credentials and rebooting into setup portal...");
-        resetWifiConfig();
-        delay(350);
-        ESP.restart();
+        Serial.println("[System] Reset Wifi clicked - queuing credential reset & reboot on network task...");
+        requestResetWifiConfig();
     }
 }
 
@@ -739,6 +927,8 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_label_set_text(lbl_set_wifi_status, "Wi-Fi: Connecting...");
     lv_obj_set_style_text_font(lbl_set_wifi_status, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(lbl_set_wifi_status, lv_color_hex(0xffffff), 0);
+    lv_obj_set_width(lbl_set_wifi_status, 272);
+    lv_label_set_long_mode(lbl_set_wifi_status, LV_LABEL_LONG_DOT);
     lv_obj_align(lbl_set_wifi_status, LV_ALIGN_LEFT_MID, 8, 0);
 
     btn_reset_wifi = lv_btn_create(r1);
@@ -757,13 +947,40 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_set_style_text_color(lbl_reset_wifi_btn, lv_color_hex(0x00f0ff), 0);
     lv_obj_center(lbl_reset_wifi_btn);
 
-    // Row 2: Controller Host/IP
+    // Row 2: Controller Host/IP + Select Host Button
     lv_obj_t* r2 = createSettingRow(settings_modal, 108);
+    lv_obj_set_style_pad_ver(r2, 0, 0);
     lbl_set_mcu_ip = lv_label_create(r2);
-    lv_label_set_text(lbl_set_mcu_ip, "Controller Host: smartbrew.local");
+    lv_label_set_text(lbl_set_mcu_ip, "Host: ...");
     lv_obj_set_style_text_font(lbl_set_mcu_ip, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(lbl_set_mcu_ip, lv_color_hex(0x38bdf8), 0);
-    lv_obj_align(lbl_set_mcu_ip, LV_ALIGN_LEFT_MID, 8, 0);
+    lv_obj_set_width(lbl_set_mcu_ip, 272);
+    lv_label_set_long_mode(lbl_set_mcu_ip, LV_LABEL_LONG_DOT);
+    lv_obj_align(lbl_set_mcu_ip, LV_ALIGN_TOP_LEFT, 8, 6);
+
+    lbl_set_mcu_status = lv_label_create(r2);
+    lv_label_set_text(lbl_set_mcu_status, "Searching for host...");
+    lv_obj_set_style_text_font(lbl_set_mcu_status, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_set_mcu_status, lv_color_hex(0x94a3b8), 0);
+    lv_obj_set_width(lbl_set_mcu_status, 272);
+    lv_label_set_long_mode(lbl_set_mcu_status, LV_LABEL_LONG_DOT);
+    lv_obj_align(lbl_set_mcu_status, LV_ALIGN_BOTTOM_LEFT, 8, -5);
+
+    btn_select_host = lv_btn_create(r2);
+    lv_obj_set_size(btn_select_host, 140, 34);
+    lv_obj_align(btn_select_host, LV_ALIGN_RIGHT_MID, -4, 0);
+    lv_obj_set_style_bg_color(btn_select_host, lv_color_hex(0x1e293b), 0);
+    lv_obj_set_style_border_color(btn_select_host, lv_color_hex(0x00f0ff), 0);
+    lv_obj_set_style_border_width(btn_select_host, 1, 0);
+    lv_obj_set_style_radius(btn_select_host, 6, 0);
+    lv_obj_set_ext_click_area(btn_select_host, 6);
+    lv_obj_add_event_cb(btn_select_host, btn_select_host_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* lbl_sel_host_btn = lv_label_create(btn_select_host);
+    lv_label_set_text(lbl_sel_host_btn, LV_SYMBOL_EDIT " Select Host");
+    lv_obj_set_style_text_font(lbl_sel_host_btn, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_sel_host_btn, lv_color_hex(0x00f0ff), 0);
+    lv_obj_center(lbl_sel_host_btn);
 
     // Row 3: Flush Duration
     lv_obj_t* r3 = createSettingRow(settings_modal, 162);
@@ -812,6 +1029,228 @@ static void createSettingsModal(lv_obj_t* parentScr) {
         lv_obj_set_style_bg_color(btn_toggle_sim, lv_color_hex(0x00f0ff), 0);
     }
     lv_obj_center(lbl_sim_btn);
+}
+
+static void createHostModal(lv_obj_t* parentScr) {
+    host_modal = lv_obj_create(parentScr);
+    lv_obj_set_size(host_modal, 464, 304);
+    lv_obj_center(host_modal);
+    lv_obj_set_style_bg_color(host_modal, lv_color_hex(0x090d16), 0);
+    lv_obj_set_style_border_color(host_modal, lv_color_hex(0x00f0ff), 0);
+    lv_obj_set_style_border_width(host_modal, 2, 0);
+    lv_obj_set_style_radius(host_modal, 10, 0);
+    lv_obj_set_style_pad_all(host_modal, 8, 0);
+    lv_obj_clear_flag(host_modal, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+
+    // Header
+    lv_obj_t* hdr = lv_obj_create(host_modal);
+    lv_obj_set_size(hdr, 448, 32);
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* lbl_title = lv_label_create(hdr);
+    lv_label_set_text(lbl_title, LV_SYMBOL_WIFI "  CONTROLLER HOST");
+    lv_obj_set_style_text_font(lbl_title, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(lbl_title, lv_color_hex(0x00f0ff), 0);
+    lv_obj_align(lbl_title, LV_ALIGN_LEFT_MID, 2, 0);
+
+    btn_host_scan = lv_btn_create(hdr);
+    lv_obj_set_size(btn_host_scan, 80, 28);
+    lv_obj_align(btn_host_scan, LV_ALIGN_RIGHT_MID, -74, 0);
+    lv_obj_set_style_bg_color(btn_host_scan, lv_color_hex(0x1e293b), 0);
+    lv_obj_set_style_border_color(btn_host_scan, lv_color_hex(0x00f0ff), 0);
+    lv_obj_set_style_border_width(btn_host_scan, 1, 0);
+    lv_obj_set_style_radius(btn_host_scan, 6, 0);
+    lv_obj_set_ext_click_area(btn_host_scan, 8);
+    lv_obj_add_event_cb(btn_host_scan, btn_host_scan_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_host_scan_btn = lv_label_create(btn_host_scan);
+    lv_label_set_text(lbl_host_scan_btn, LV_SYMBOL_REFRESH " SCAN");
+    lv_obj_set_style_text_font(lbl_host_scan_btn, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_host_scan_btn, lv_color_hex(0x00f0ff), 0);
+    lv_obj_center(lbl_host_scan_btn);
+
+    lv_obj_t* btn_back = lv_btn_create(hdr);
+    lv_obj_set_size(btn_back, 66, 28);
+    lv_obj_align(btn_back, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(btn_back, lv_color_hex(0x0284c7), 0);
+    lv_obj_set_style_bg_color(btn_back, lv_color_hex(0x0369a1), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn_back, 6, 0);
+    lv_obj_set_ext_click_area(btn_back, 8);
+    lv_obj_add_event_cb(btn_back, btn_host_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* lbl_back = lv_label_create(btn_back);
+    lv_label_set_text(lbl_back, "BACK");
+    lv_obj_set_style_text_font(lbl_back, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_back, lv_color_hex(0xffffff), 0);
+    lv_obj_center(lbl_back);
+
+    // Manual input row
+    ta_host_input = lv_textarea_create(host_modal);
+    lv_obj_set_size(ta_host_input, 352, 36);
+    lv_obj_align(ta_host_input, LV_ALIGN_TOP_LEFT, 0, 38);
+    lv_textarea_set_one_line(ta_host_input, true);
+    lv_textarea_set_max_length(ta_host_input, 63);
+    lv_textarea_set_accepted_chars(ta_host_input, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:/");
+    lv_textarea_set_placeholder_text(ta_host_input, "smartbrew.local or 192.168.x.x");
+    lv_obj_set_style_bg_color(ta_host_input, lv_color_hex(0x0f172a), 0);
+    lv_obj_set_style_border_color(ta_host_input, lv_color_hex(0x334155), 0);
+    lv_obj_set_style_border_color(ta_host_input, lv_color_hex(0x00f0ff), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(ta_host_input, 1, 0);
+    lv_obj_set_style_radius(ta_host_input, 6, 0);
+    lv_obj_set_style_text_font(ta_host_input, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(ta_host_input, lv_color_hex(0xf8fafc), 0);
+    lv_obj_set_style_pad_ver(ta_host_input, 8, 0);
+    lv_obj_set_style_pad_hor(ta_host_input, 10, 0);
+    lv_obj_add_event_cb(ta_host_input, ta_host_event_cb, LV_EVENT_ALL, NULL);
+
+    btn_host_connect = lv_btn_create(host_modal);
+    lv_obj_set_size(btn_host_connect, 88, 36);
+    lv_obj_align(btn_host_connect, LV_ALIGN_TOP_RIGHT, 0, 38);
+    lv_obj_set_style_bg_color(btn_host_connect, lv_color_hex(0x10b981), 0);
+    lv_obj_set_style_bg_color(btn_host_connect, lv_color_hex(0x059669), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn_host_connect, 6, 0);
+    lv_obj_set_ext_click_area(btn_host_connect, 6);
+    lv_obj_add_event_cb(btn_host_connect, btn_host_connect_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* lbl_conn = lv_label_create(btn_host_connect);
+    lv_label_set_text(lbl_conn, "CONNECT");
+    lv_obj_set_style_text_font(lbl_conn, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_conn, lv_color_hex(0xffffff), 0);
+    lv_obj_center(lbl_conn);
+
+    // Scan status label
+    lbl_host_scan_status = lv_label_create(host_modal);
+    lv_label_set_text(lbl_host_scan_status, "Tap SCAN to discover controllers, or tap box above to edit.");
+    lv_obj_set_width(lbl_host_scan_status, 444);
+    lv_label_set_long_mode(lbl_host_scan_status, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(lbl_host_scan_status, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0x94a3b8), 0);
+    lv_obj_align(lbl_host_scan_status, LV_ALIGN_TOP_LEFT, 2, 80);
+
+    // Discovered controller list
+    host_list = lv_obj_create(host_modal);
+    lv_obj_set_size(host_list, 448, 186);
+    lv_obj_align(host_list, LV_ALIGN_TOP_MID, 0, 100);
+    lv_obj_set_style_bg_opa(host_list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(host_list, 0, 0);
+    lv_obj_set_style_pad_all(host_list, 0, 0);
+    lv_obj_set_style_pad_row(host_list, 6, 0);
+    lv_obj_set_flex_flow(host_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(host_list, LV_SCROLLBAR_MODE_AUTO);
+
+    // On-screen keyboard (shown when editing manual host)
+    kb_host = lv_keyboard_create(host_modal);
+    lv_obj_set_size(kb_host, 448, 204);
+    lv_obj_align(kb_host, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(kb_host, ta_host_input);
+    lv_keyboard_set_mode(kb_host, LV_KEYBOARD_MODE_TEXT_LOWER);
+    lv_obj_set_style_bg_color(kb_host, lv_color_hex(0x0b1120), 0);
+    lv_obj_set_style_bg_color(kb_host, lv_color_hex(0x1e293b), LV_PART_ITEMS);
+    lv_obj_set_style_border_color(kb_host, lv_color_hex(0x334155), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(kb_host, 1, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(kb_host, lv_color_hex(0xf8fafc), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(kb_host, lv_color_hex(0x0284c7), (lv_style_selector_t)LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_add_event_cb(kb_host, kb_host_event_cb, LV_EVENT_ALL, NULL);
+    lv_obj_add_flag(kb_host, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool hostModalVisible() {
+    return host_modal && !lv_obj_has_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+void updateEspressoUiControllerScan(const ControllerScanState& scan) {
+    if (!host_list || !lbl_host_scan_status) return;
+    if (!hostModalVisible()) return;
+
+    char curHost[64] = "";
+    char curIp[24] = "";
+    getControllerHost(curHost, sizeof(curHost));
+    getControllerResolvedIp(curIp, sizeof(curIp));
+
+    static uint32_t s_last_drawn_scan_seq = UINT32_MAX;
+    static char s_last_drawn_host[64] = "";
+    static char s_last_drawn_ip[24] = "";
+    if (s_last_drawn_scan_seq == scan.seq &&
+        strcasecmp(s_last_drawn_host, curHost) == 0 &&
+        strcmp(s_last_drawn_ip, curIp) == 0) {
+        return;
+    }
+    s_last_drawn_scan_seq = scan.seq;
+    strlcpy(s_last_drawn_host, curHost, sizeof(s_last_drawn_host));
+    strlcpy(s_last_drawn_ip, curIp, sizeof(s_last_drawn_ip));
+    s_ui_scan_cache = scan;
+
+    if (lbl_host_scan_btn) {
+        lv_label_set_text(lbl_host_scan_btn, scan.scanning ? "SCANNING" : (LV_SYMBOL_REFRESH " SCAN"));
+    }
+
+    if (scan.scanning) {
+        lv_label_set_text(lbl_host_scan_status, "Scanning local network for SmartBrew controllers...");
+        lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0x00f0ff), 0);
+    } else if (!scan.completed) {
+        lv_label_set_text(lbl_host_scan_status, "Tap SCAN to discover controllers, or tap box above to edit.");
+        lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0x94a3b8), 0);
+    } else if (scan.count == 0) {
+        lv_label_set_text(lbl_host_scan_status, "No controllers found via mDNS. Enter host or IP above.");
+        lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0xf59e0b), 0);
+    } else {
+        char stBuf[64];
+        snprintf(stBuf, sizeof(stBuf), "Found %d controller%s on network (tap to select):",
+                 scan.count, scan.count == 1 ? "" : "s");
+        lv_label_set_text(lbl_host_scan_status, stBuf);
+        lv_obj_set_style_text_color(lbl_host_scan_status, lv_color_hex(0x10b981), 0);
+    }
+
+    lv_obj_clean(host_list);
+    for (int i = 0; i < scan.count; ++i) {
+        const DiscoveredController& item = scan.items[i];
+        const bool isActive = (strcasecmp(item.host, curHost) == 0) ||
+                              (curIp[0] != '\0' && strcmp(item.ip, curIp) == 0 && strcasecmp(curHost, item.ip) == 0);
+
+        lv_obj_t* row = lv_btn_create(host_list);
+        lv_obj_set_size(row, 434, 46);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x0f172a), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x1e293b), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(row, lv_color_hex(isActive ? 0x10b981 : 0x334155), 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(row, host_item_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+
+        lv_obj_t* lbl_h = lv_label_create(row);
+        lv_label_set_text(lbl_h, item.host);
+        lv_obj_set_width(lbl_h, 340);
+        lv_label_set_long_mode(lbl_h, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(lbl_h, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(lbl_h, lv_color_hex(0xf8fafc), 0);
+        lv_obj_align(lbl_h, LV_ALIGN_TOP_LEFT, 10, 6);
+
+        char sub[64];
+        if (item.fw[0] != '\0') {
+            snprintf(sub, sizeof(sub), "%s  |  fw %s", item.ip, item.fw);
+        } else {
+            snprintf(sub, sizeof(sub), "%s", item.ip);
+        }
+        lv_obj_t* lbl_sub = lv_label_create(row);
+        lv_label_set_text(lbl_sub, sub);
+        lv_obj_set_width(lbl_sub, 340);
+        lv_label_set_long_mode(lbl_sub, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(lbl_sub, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lbl_sub, lv_color_hex(0x94a3b8), 0);
+        lv_obj_align(lbl_sub, LV_ALIGN_BOTTOM_LEFT, 10, -5);
+
+        lv_obj_t* lbl_act = lv_label_create(row);
+        lv_label_set_text(lbl_act, isActive ? "ACTIVE" : "USE >");
+        lv_obj_set_style_text_font(lbl_act, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(lbl_act, lv_color_hex(isActive ? 0x10b981 : 0x00f0ff), 0);
+        lv_obj_align(lbl_act, LV_ALIGN_RIGHT_MID, -10, 0);
+    }
 }
 
 static void createFlushModal(lv_obj_t* parentScr) {
@@ -1610,6 +2049,7 @@ void createEspressoUi() {
     // Construct Modals
     createPortalModal(scr);
     createSettingsModal(scr);
+    createHostModal(scr);
     createFlushModal(scr);
     createHistoryModal(scr);
 
@@ -1657,6 +2097,9 @@ void updateEspressoUiTelemetry(const TelemetryData& data) {
             lv_obj_set_style_bg_color(dot_mcu, lv_color_hex(data.mcu_connected ? 0x10b981 : 0xf43f5e), 0);
             lv_obj_set_style_border_color(dot_mcu, lv_color_hex(data.mcu_connected ? 0x047857 : 0x9f1239), 0);
         }
+    }
+    if (settings_modal && !lv_obj_has_flag(settings_modal, LV_OBJ_FLAG_HIDDEN)) {
+        refreshSettingsModalLabels(data.mcu_connected);
     }
 
     // 2. Scale Connection Status Pill (Dot & Text)
