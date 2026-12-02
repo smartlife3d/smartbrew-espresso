@@ -70,6 +70,7 @@
 #include "brew_controller.h"
 
 #include <LittleFS.h>
+#include <ArduinoJson.h>
 #include <ESPAsyncWebServer.h>
 #include <Wire.h>
 
@@ -751,8 +752,29 @@ static void seedFilesystem() {
 
     static const char* kSeedProfileIds[] = {
         "blooming_allonge", "classic_9bar", "turbo_shot", "gentle_lever", "italian_dark",
-        "londinium", "iuiuiu_classic", "adaptive", "blooming_flow", "slow_pi_flat"
+        "slow_pi_flat"
     };
+
+    static const char* kRetiredSeedProfileIds[] = {
+        "londinium", "iuiuiu_classic", "adaptive", "blooming_flow"
+    };
+
+    bool retiredRemoved = false;
+    for (const char* pid : kRetiredSeedProfileIds) {
+        char pPath[64];
+        snprintf(pPath, sizeof(pPath), "/profiles/%s.json", pid);
+        if (!LittleFS.exists(pPath)) continue;
+        File existing = LittleFS.open(pPath, "r");
+        if (!existing) continue;
+        const String content = existing.readString();
+        existing.close();
+        if (ProfileEngine::seedVersionOf(content) >= 0) {
+            if (LittleFS.remove(pPath)) {
+                retiredRemoved = true;
+                SB_LOGI("Retired built-in profile %s removed", pPath);
+            }
+        }
+    }
 
     // A built-in profile is (re)written only when
     //   - the file does not exist,
@@ -801,6 +823,31 @@ static void seedFilesystem() {
         SB_LOGI("Profile %s %s (seed v%d)", pPath, why, ProfileEngine::SB_SEED_PROFILE_VERSION);
     }
 
+    if (retiredRemoved && LittleFS.exists("/profiles/index.json")) {
+        File idx = LittleFS.open("/profiles/index.json", "r");
+        String activeId;
+        if (idx) {
+            StaticJsonDocument<128> idoc;
+            if (!deserializeJson(idoc, idx)) {
+                activeId = idoc["active"] | "";
+            }
+            idx.close();
+        }
+        if (!activeId.isEmpty()) {
+            bool matchesRetired = false;
+            for (const char* pid : kRetiredSeedProfileIds) {
+                if (activeId == pid) {
+                    matchesRetired = true;
+                    break;
+                }
+            }
+            if (matchesRetired && !LittleFS.exists(String("/profiles/") + activeId + ".json")) {
+                File f = LittleFS.open("/profiles/index.json", "w");
+                if (f) { f.print("{\"active\":\"classic_9bar\"}"); f.close(); }
+                SB_LOGI("Active profile reset to classic_9bar after removing retired preset '%s'", activeId.c_str());
+            }
+        }
+    }
     if (!LittleFS.exists("/profiles/index.json")) {
         File f = LittleFS.open("/profiles/index.json", "w");
         if (f) { f.print("{\"active\":\"classic_9bar\"}"); f.close(); }

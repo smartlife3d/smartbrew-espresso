@@ -172,18 +172,10 @@ the log line names the trigger, its measured value and the threshold.
 | `blooming_allonge` | Blooming Espresso (Light Roast) | 40 g | 55 s | Fast Fill 3 bar, 5 s or `pressure_ge 2.5` OR `weight_ge 1.5` → Zero-Power Bloom `power` 0 %, 12 s → Ramp to Peak 2→8.5 bar `ease_in_out` 4 s → Declining Extraction 8.5→5.5 bar `ease_out` 30 s or `weight_ge 40` |
 | `gentle_lever` | Gentle Lever Profile | 36 g | 45 s | Low Soak 1.5 bar, 8 s or `weight_ge 1.0` → Spring Ramp 2→8.5 bar `ease_in_out` 3 s → Spring Decay 8.5→5 bar `ease_out` 25 s or `weight_ge 36` |
 | `italian_dark` | Italian Dark Roast | 30 g | 35 s | Soft Pre-Wet 2 bar, 3 s → 9-Bar Flat Pull 9 bar `constant` 25 s or `weight_ge 30` |
-| `londinium` | Londinium (Lever) | 40 g | 60 s | Fill 4 bar 10 s or `pressure_ge 4` → Soak `pause` 10 s or `pressure_le 0.7` → Rise 4→9 bar 1.5 s → Hold 9 bar 4 s → Lever Decline 9→3 bar 20 s or `weight_ge 40`; flow limit 3 ml/s from the rise on |
-| `iuiuiu_classic` | IUIUIU Classic | 36 g | 75 s | Flow Pre-Infusion 3 ml/s ≤ 4 bar, 20 s or `pressure_ge 4` OR `weight_ge 4` → Soak `pause` 30 s or `pressure_le 2` OR `weight_ge 4` → Ramp 2→7.5 bar 5 s → Transition 7.5→6 bar 4 s (≤ 3 ml/s) → Declining Flow 2.5→1 ml/s ≤ 6 bar, 15 s or `weight_ge 36` |
-| `adaptive` | Adaptive (Flow) | 36 g | 75 s | Fill 3 bar ≤ 7 ml/s, 20 s or `pressure_ge 3` → Hold 3 bar 6 s → Rise 3→9 bar 6 s → Adaptive Flow 2→2.5 ml/s ≤ 9 bar, 30 s or `weight_ge 36` |
-| `blooming_flow` | Blooming Espresso (Flow) | 36 g | 80 s | Flow Fill 4 ml/s ≤ 7 bar, 20 s or `pressure_ge 7` → Bloom `pause` 30 s or `pressure_le 0.6` OR `weight_ge 5` → Ramp 0.5→2 ml/s ≤ 9 bar 5 s → Steady Flow 2 ml/s ≤ 6 bar, 15 s or `weight_ge 36` |
 | `slow_pi_flat` | Slow Pre-Infusion + 9 Bar | 36 g | 60 s | Low-Flow Pre-Infusion 1.5 ml/s ≤ 4 bar, 15 s or `weight_ge 2` → Ramp 4→9 bar 4 s → 9-Bar Extraction 30 s or `weight_ge 36` |
 
 Every built-in runs its pump without a power cap (`maxPsmPct` 100) except a `power` phase, where
-the value is the pump power itself. `londinium`, `iuiuiu_classic`, `adaptive` and `blooming_flow`
-are adapted from the default profiles of [Gaggiuino](https://github.com/Zer0-bit/gaggiuino)
-(`src/eeprom_data/default_profiles.h`), licensed CC BY-NC 4.0; see [THIRD_PARTY.md](../THIRD_PARTY.md).
-Gaggiuino's "0 = continue from the current value" start points are given fixed values here, and
-its temperature setpoints are not used (this controller does not drive the heater).
+the value is the pump power itself.
 
 All built-ins use OR logic. The presets live in
 `ProfileEngine::getPresetJson()`. `classic_9bar` is the default active profile; if the active
@@ -191,7 +183,7 @@ profile cannot be loaded, the engine falls back to `blooming_allonge`.
 
 ### How built-ins are seeded and updated
 
-At every boot `seedFilesystem()` in `src/main.cpp` checks the ten built-in files. It writes
+At every boot `seedFilesystem()` in `src/main.cpp` checks the six built-in files. It writes
 `/profiles/<id>.json` from the preset, tagged with `"seed_version": SB_SEED_PROFILE_VERSION`
 (currently 2), when one of these is true:
 

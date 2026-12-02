@@ -640,7 +640,7 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
 
         static const char* const kStandardPresets[] = {
             "classic_9bar", "turbo_shot", "blooming_allonge", "gentle_lever", "italian_dark",
-            "londinium", "iuiuiu_classic", "adaptive", "blooming_flow", "slow_pi_flat"
+            "slow_pi_flat"
         };
         const size_t kPresetCount = sizeof(kStandardPresets) / sizeof(kStandardPresets[0]);
 

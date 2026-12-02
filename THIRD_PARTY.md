@@ -57,16 +57,6 @@ Apache-2.0 text: [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
 
 ## 2. Third-party code stored in this repository
 
-### Gaggiuino default profiles — `src/control/profile_engine.cpp`
-The built-in profiles `londinium`, `iuiuiu_classic`, `adaptive` and `blooming_flow` are adapted
-from the default profiles of [Gaggiuino](https://github.com/Zer0-bit/gaggiuino)
-(`src/eeprom_data/default_profiles.h`). Copyright the Gaggiuino contributors, licensed under
-[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Changes: the phase parameters
-were translated into this controller's phase format (flow / pressure limits, `pause` soaks, fixed
-start values where Gaggiuino continues from the current value) and the temperature setpoints were
-dropped. Each profile's `author` field names the source. Non-commercial use only, as for the
-rest of this project.
-
 ### Arduino_GFX — `display-waveshare-3.5/lib/GFX_Library_for_Arduino/`
 - **Origin:** [moononournation/Arduino_GFX](https://github.com/moononournation/Arduino_GFX), which
   builds on the Adafruit GFX Library.

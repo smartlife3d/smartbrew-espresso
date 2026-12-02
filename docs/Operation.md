@@ -110,7 +110,7 @@ settings (`/config.json`) in the LittleFS partition (`0x610000`, 1.875 MB on 8 M
 | `./flash.sh --fs`, `--fs-only`, `pio run -t uploadfs` | A new LittleFS image over the whole partition | **Lost** (the image replaces, it does not merge) | Kept in NVS, restored at boot |
 | `./flash.sh --erase`, `pio run -t erase` | Wipes the whole flash | **Lost** | **Lost** |
 
-After a filesystem wipe the controller writes the five built-in profiles back at the next boot.
+After a filesystem wipe the controller writes the six built-in profiles back at the next boot.
 Edited built-in profiles and your own profiles are gone.
 
 **Use `flash.sh` for anything destructive.** It asks you to type `wipe`, saves the partition to
