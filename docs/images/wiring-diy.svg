@@ -1,0 +1,515 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1640" viewBox="0 0 1280 1640" font-family="'Avenir Next', 'Segoe UI', Helvetica, Arial, sans-serif">
+<defs><pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0 L0 0 0 20" fill="none" stroke="#ece8dc" stroke-width="1"/></pattern><pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="10" stroke="#ffd8cc" stroke-width="4"/></pattern></defs>
+<rect width="1280" height="1640" fill="#fbfaf6"/>
+<rect x="24" y="24" width="1232" height="1592" fill="url(#grid)"/>
+<rect x="14" y="14" width="1252" height="1612" fill="none" stroke="#2b2b2b" stroke-width="2"/>
+<rect x="24" y="24" width="1232" height="1592" fill="none" stroke="#2b2b2b" stroke-width="0.8"/>
+<text x="101.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">1</text>
+<text x="101.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">1</text>
+<text x="255.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">2</text>
+<text x="255.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">2</text>
+<text x="409.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">3</text>
+<text x="409.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">3</text>
+<text x="563.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">4</text>
+<text x="563.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">4</text>
+<text x="717.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">5</text>
+<text x="717.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">5</text>
+<text x="871.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">6</text>
+<text x="871.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">6</text>
+<text x="1025.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">7</text>
+<text x="1025.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">7</text>
+<text x="1179.0" y="22" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">8</text>
+<text x="1179.0" y="1625" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">8</text>
+<text x="19" y="106.6" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">A</text>
+<text x="1261" y="106.6" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">A</text>
+<text x="19" y="265.8" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">B</text>
+<text x="1261" y="265.8" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">B</text>
+<text x="19" y="425.0" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">C</text>
+<text x="1261" y="425.0" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">C</text>
+<text x="19" y="584.2" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">D</text>
+<text x="1261" y="584.2" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">D</text>
+<text x="19" y="743.4" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">E</text>
+<text x="1261" y="743.4" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">E</text>
+<text x="19" y="902.6" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">F</text>
+<text x="1261" y="902.6" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">F</text>
+<text x="19" y="1061.8" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">G</text>
+<text x="1261" y="1061.8" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">G</text>
+<text x="19" y="1221.0" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">H</text>
+<text x="1261" y="1221.0" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">H</text>
+<text x="19" y="1380.2" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J</text>
+<text x="1261" y="1380.2" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J</text>
+<text x="19" y="1539.4" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">K</text>
+<text x="1261" y="1539.4" font-size="9" font-weight="bold" fill="#888" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">K</text>
+<rect x="36" y="40" width="386" height="512" fill="url(#hatch)" stroke="#e8590c" stroke-width="1.2" stroke-dasharray="10 5"/>
+<rect x="36" y="40" width="250" height="22" fill="#e8590c"/>
+<text x="46" y="56" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">⚡ MAINS ZONE · UNPLUG FIRST</text>
+<rect x="436" y="40" width="190" height="22" fill="#2b8a3e"/>
+<text x="446" y="56" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">LOW VOLTAGE · 3.3 / 5 V</text>
+<text x="640" y="56" font-size="12" font-weight="normal" fill="#555" text-anchor="start" font-style="italic">Numbered tags = soldering checklist rows in docs/Hardware.md §10</text>
+<path d="M815,215 L815,860" fill="none" stroke="#fab005" stroke-width="4" stroke-linecap="round"/>
+<path d="M840,330 L840,1170" fill="none" stroke="#343a40" stroke-width="4" stroke-linecap="round"/>
+<path d="M790,1045 L790,1170" fill="none" stroke="#e64980" stroke-width="4" stroke-linecap="round"/>
+<text x="803" y="520" font-size="10" font-weight="bold" fill="#c08a00" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" transform="rotate(-90 803 520)">+3V3 RAIL</text>
+<text x="854" y="420" font-size="10" font-weight="bold" fill="#555" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" transform="rotate(90 854 420)">GND RAIL</text>
+<text x="778" y="1102" font-size="10" font-weight="bold" fill="#e64980" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" transform="rotate(-90 778 1102)">+5V</text>
+<rect x="54" y="134" width="210" height="150" fill="#000" opacity="0.07"/>
+<rect x="50" y="130" width="210" height="150" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="50" y="130" width="210" height="24" fill="#495057"/>
+<text x="60" y="147" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">ESPRESSO MACHINE</text>
+<text x="62" y="176" font-size="11" font-weight="normal" fill="#555" text-anchor="start">Take the two wires off the</text>
+<text x="62" y="191" font-size="11" font-weight="normal" fill="#555" text-anchor="start">pump and bring them here.</text>
+<text x="250" y="219" font-size="11" font-weight="bold" fill="#d9480f" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">pump A</text>
+<text x="250" y="264" font-size="11" font-weight="bold" fill="#3b5bdb" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">pump B</text>
+<text x="62" y="272" font-size="10" font-weight="bold" fill="#666" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">BTN B</text>
+<text x="104" y="254" font-size="10" font-weight="bold" fill="#666" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">BTN A</text>
+<rect x="424" y="134" width="280" height="240" fill="#000" opacity="0.07"/>
+<rect x="420" y="130" width="280" height="240" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="420" y="130" width="280" height="24" fill="#1864ab"/>
+<text x="430" y="147" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">ROBOTDYN AC DIMMER</text>
+<text x="560" y="176" font-size="11" font-weight="normal" fill="#555" text-anchor="middle">1 channel · TRIAC + zero-cross</text>
+<text x="560" y="192" font-size="11" font-weight="normal" fill="#555" text-anchor="middle">screw terminals ◂  ▸ logic header</text>
+<rect x="420" y="206" width="14" height="18" fill="#ced4da" stroke="#2b2b2b"/>
+<line x1="423" y1="211" x2="431" y2="219" stroke="#2b2b2b" stroke-width="1.2"/>
+<text x="442" y="219" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">AC-IN L</text>
+<rect x="420" y="251" width="14" height="18" fill="#ced4da" stroke="#2b2b2b"/>
+<line x1="423" y1="256" x2="431" y2="264" stroke="#2b2b2b" stroke-width="1.2"/>
+<text x="442" y="264" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">AC-IN N</text>
+<rect x="420" y="291" width="14" height="18" fill="#ced4da" stroke="#2b2b2b"/>
+<line x1="423" y1="296" x2="431" y2="304" stroke="#2b2b2b" stroke-width="1.2"/>
+<text x="442" y="304" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">LOAD L</text>
+<rect x="420" y="331" width="14" height="18" fill="#ced4da" stroke="#2b2b2b"/>
+<line x1="423" y1="336" x2="431" y2="344" stroke="#2b2b2b" stroke-width="1.2"/>
+<text x="442" y="344" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">LOAD N</text>
+<text x="690" y="219" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">VCC</text>
+<text x="690" y="249" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">Z-C</text>
+<text x="690" y="279" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">PSM/DIM</text>
+<text x="690" y="334" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GND</text>
+<text x="560" y="360" font-size="10" font-weight="normal" fill="#888" text-anchor="middle" font-style="italic">names vary by board revision: follow the silkscreen</text>
+<rect x="134" y="454" width="200" height="95" fill="#000" opacity="0.07"/>
+<rect x="130" y="450" width="200" height="95" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="130" y="450" width="200" height="24" fill="#495057"/>
+<text x="140" y="467" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">PUMP</text>
+<text x="170" y="492" font-size="12" font-weight="bold" fill="#f59f00" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">A</text>
+<text x="290" y="492" font-size="12" font-weight="bold" fill="#3b5bdb" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">B</text>
+<text x="230" y="508" font-size="11" font-weight="normal" fill="#555" text-anchor="middle">vibratory (Ulka-style)</text>
+<text x="230" y="523" font-size="10" font-weight="normal" fill="#888" text-anchor="middle">rotary pumps: not supported</text>
+<rect x="185" y="374" width="90" height="32" fill="#fff" stroke="#b5651d" stroke-width="1.4"/>
+<rect x="193" y="384" width="30" height="12" fill="#fff" stroke="#333" stroke-width="2"/>
+<line x1="223" y1="390" x2="236" y2="390" stroke="#333" stroke-width="2"/>
+<line x1="236" y1="381" x2="236" y2="399" stroke="#333" stroke-width="2.5"/>
+<line x1="243" y1="381" x2="243" y2="399" stroke="#333" stroke-width="2.5"/>
+<line x1="243" y1="390" x2="267" y2="390" stroke="#333" stroke-width="2"/>
+<text x="302" y="386" font-size="11" font-weight="bold" fill="#8a4b12" text-anchor="start">SN1 snubber across the pump</text>
+<text x="302" y="401" font-size="11" font-weight="normal" fill="#8a4b12" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">39 Ω 1 W flameproof + 10 nF X2</text>
+<text x="302" y="415" font-size="10" font-weight="normal" fill="#8a4b12" text-anchor="start">(X2 rated ≥ 275 VAC)</text>
+<path d="M260,215 L420,215" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M260,215 L420,215" fill="none" stroke="#d9480f" stroke-width="3.2" stroke-linecap="round"/>
+<text x="272" y="207" font-size="10" font-weight="normal" fill="#d9480f" text-anchor="start" font-style="italic">switched live</text>
+<path d="M260,260 L420,260" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M260,260 L420,260" fill="none" stroke="#3b5bdb" stroke-width="3.2" stroke-linecap="round"/>
+<text x="272" y="252" font-size="10" font-weight="normal" fill="#3b5bdb" text-anchor="start" font-style="italic">neutral</text>
+<path d="M420,300 L180.0,300.0 Q170,300 170.0,310.0 L170,450" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M420,300 L180.0,300.0 Q170,300 170.0,310.0 L170,450" fill="none" stroke="#f59f00" stroke-width="3.2" stroke-linecap="round"/>
+<text x="300" y="293" font-size="10" font-weight="normal" fill="#b07000" text-anchor="start" font-style="italic">new wire → pump A</text>
+<path d="M420,340 L300.0,340.0 Q290,340 290.0,350.0 L290,450" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M420,340 L300.0,340.0 Q290,340 290.0,350.0 L290,450" fill="none" stroke="#3b5bdb" stroke-width="3.2" stroke-linecap="round"/>
+<text x="300" y="333" font-size="10" font-weight="normal" fill="#3b5bdb" text-anchor="start" font-style="italic">new wire → pump B</text>
+<path d="M170,390 L185,390" fill="none" stroke="#333" stroke-width="2" stroke-linecap="round"/>
+<path d="M275,390 L290,390" fill="none" stroke="#333" stroke-width="2" stroke-linecap="round"/>
+<circle cx="260" cy="215" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="260" cy="260" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="170" cy="450" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="290" cy="450" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="165.5" y="385.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 170 390)"/>
+<rect x="285.5" y="385.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 290 390)"/>
+<rect x="484" y="564" width="160" height="110" fill="#000" opacity="0.07"/>
+<rect x="480" y="560" width="160" height="110" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="480" y="560" width="160" height="24" fill="#0b7285"/>
+<text x="490" y="577" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">U3 OPTO RELAY</text>
+<text x="560" y="624" font-size="11" font-weight="normal" fill="#555" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">TLP222A / AQY212EH</text>
+<text x="560" y="639" font-size="10" font-weight="normal" fill="#888" text-anchor="middle">dot / notch = pin 1</text>
+<text x="490" y="604" font-size="11" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">4</text>
+<text x="490" y="649" font-size="11" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">3</text>
+<text x="632" y="604" font-size="11" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">1 +</text>
+<text x="632" y="649" font-size="11" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">2 −</text>
+<path d="M100,280 L100.0,590.0 Q100,600 110.0,600.0 L480,600" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M100,280 L100.0,590.0 Q100,600 110.0,600.0 L480,600" fill="none" stroke="#868e96" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="8 5"/>
+<path d="M60,280 L60.0,635.0 Q60,645 70.0,645.0 L480,645" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M60,280 L60.0,635.0 Q60,645 70.0,645.0 L480,645" fill="none" stroke="#868e96" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="8 5"/>
+<text x="120" y="592" font-size="10" font-weight="normal" fill="#666" text-anchor="start" font-style="italic">across the machine's brew button, in parallel</text>
+<text x="120" y="637" font-size="10" font-weight="normal" fill="#666" text-anchor="start" font-style="italic">low-voltage button only · never a mains switch</text>
+<path d="M640,600 L900,600" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M640,600 L900,600" fill="none" stroke="#1098ad" stroke-width="3.2" stroke-linecap="round"/>
+<rect x="665" y="593" width="50" height="14" fill="#fff" stroke="#1098ad" stroke-width="2.5"/>
+<text x="690.0" y="588" font-size="11" font-weight="bold" fill="#1098ad" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">R3 330Ω</text>
+<path d="M640,645 L840,645" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M640,645 L840,645" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<circle cx="480" cy="600" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="480" cy="645" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="640" cy="600" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="640" cy="645" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="484" y="704" width="200" height="105" fill="#000" opacity="0.07"/>
+<rect x="480" y="700" width="200" height="105" fill="#fff" stroke="#2b2b2b" stroke-width="1.4" stroke-dasharray="5 4"/>
+<rect x="480" y="700" width="200" height="24" fill="#868e96" stroke-dasharray="5 4"/>
+<text x="490" y="717" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">UART DISPLAY · OPTIONAL</text>
+<text x="492" y="748" font-size="10" font-weight="normal" fill="#666" text-anchor="start">3.3 V logic</text>
+<text x="492" y="762" font-size="10" font-weight="normal" fill="#888" text-anchor="start">Wi-Fi displays</text>
+<text x="492" y="775" font-size="10" font-weight="normal" fill="#888" text-anchor="start">need no wires</text>
+<text x="670" y="739" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">RX</text>
+<circle cx="680" cy="735" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="670" y="769" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">TX</text>
+<circle cx="680" cy="765" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="670" y="794" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GND</text>
+<circle cx="680" cy="790" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<path d="M680,735 L900,735" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,735 L900,735" fill="none" stroke="#748ffc" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="8 5"/>
+<path d="M680,765 L900,765" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,765 L900,765" fill="none" stroke="#748ffc" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="8 5"/>
+<path d="M680,790 L840,790" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,790 L840,790" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="8 5"/>
+<rect x="484" y="832" width="200" height="167" fill="#000" opacity="0.07"/>
+<rect x="480" y="828" width="200" height="167" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="480" y="828" width="200" height="24" fill="#5f3dc4"/>
+<text x="490" y="845" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">ADS1115 · OPTIONAL</text>
+<text x="492" y="880" font-size="10" font-weight="normal" fill="#666" text-anchor="start">16-bit ADC</text>
+<text x="490" y="909" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">AIN0</text>
+<text x="492" y="945" font-size="10" font-weight="normal" fill="#666" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">ADDR → GND</text>
+<text x="492" y="958" font-size="10" font-weight="normal" fill="#666" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">= I²C 0x48</text>
+<text x="670" y="864" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">VDD</text>
+<text x="670" y="894" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">SDA</text>
+<text x="670" y="924" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">SCL</text>
+<text x="670" y="954" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GND</text>
+<text x="670" y="979" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">ADDR</text>
+<path d="M680,860 L815,860" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,860 L815,860" fill="none" stroke="#fab005" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M680,890 L900,890" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,890 L900,890" fill="none" stroke="#f06595" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M680,920 L900,920" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,920 L900,920" fill="none" stroke="#94d82d" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M680,950 L840,950" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,950 L840,950" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M680,975 L840,975" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M680,975 L840,975" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<circle cx="680" cy="860" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="680" cy="890" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="680" cy="920" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="680" cy="950" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="680" cy="975" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="44" y="854" width="260" height="110" fill="#000" opacity="0.07"/>
+<rect x="40" y="850" width="260" height="110" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="40" y="850" width="260" height="24" fill="#9c6644"/>
+<text x="50" y="867" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">PRESSURE TRANSDUCER S1</text>
+<text x="52" y="893" font-size="11" font-weight="normal" fill="#555" text-anchor="start">0.5–4.5 V out · 5 V supply</text>
+<text x="52" y="908" font-size="11" font-weight="normal" fill="#555" text-anchor="start">on a brass tee after the pump</text>
+<text x="290" y="909" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">OUT</text>
+<text x="120" y="950" font-size="10" font-weight="bold" fill="#e64980" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">VCC red</text>
+<text x="200" y="950" font-size="10" font-weight="bold" fill="#2b2b2b" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GND black</text>
+<path d="M300,905 L480,905" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M300,905 L480,905" fill="none" stroke="#9c6644" stroke-width="3.2" stroke-linecap="round"/>
+<rect x="318" y="898" width="50" height="14" fill="#fff" stroke="#9c6644" stroke-width="2.5"/>
+<text x="343.0" y="893" font-size="11" font-weight="bold" fill="#9c6644" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">R1 10k</text>
+<path d="M395,905 L395,1110" fill="none" stroke="#9c6644" stroke-width="3.2" stroke-linecap="round"/>
+<rect x="388" y="940" width="14" height="60" fill="#fff" stroke="#9c6644" stroke-width="2.5"/>
+<text x="383" y="968" font-size="11" font-weight="bold" fill="#9c6644" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">R2</text>
+<text x="383" y="982" font-size="11" font-weight="bold" fill="#9c6644" text-anchor="end" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">20k</text>
+<path d="M425,905 L425.0,1005.0 Q425,1015 435.0,1015.0 L900,1015" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M425,905 L425.0,1005.0 Q425,1015 435.0,1015.0 L900,1015" fill="none" stroke="#9c6644" stroke-width="3.2" stroke-linecap="round"/>
+<text x="440" y="1008" font-size="10" font-weight="normal" fill="#9c6644" text-anchor="start" font-style="italic">junction → GPIO 1 (fallback ADC)</text>
+<text x="410" y="893" font-size="10" font-weight="normal" fill="#9c6644" text-anchor="middle" font-style="italic">junction</text>
+<path d="M200,960 L200.0,1100.0 Q200,1110 210.0,1110.0 L840,1110" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M200,960 L200.0,1100.0 Q200,1110 210.0,1110.0 L840,1110" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M120,960 L120.0,1130.0 Q120,1140 130.0,1140.0 L790,1140" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M120,960 L120.0,1130.0 Q120,1140 130.0,1140.0 L790,1140" fill="none" stroke="#e64980" stroke-width="3.2" stroke-linecap="round"/>
+<circle cx="300" cy="905" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="480" cy="905" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="120" cy="960" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="200" cy="960" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="390.5" y="900.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 395 905)"/>
+<rect x="420.5" y="900.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 425 905)"/>
+<rect x="390.5" y="1105.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 395 1110)"/>
+<rect x="724" y="1174" width="190" height="72" fill="#000" opacity="0.07"/>
+<rect x="720" y="1170" width="190" height="72" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="720" y="1170" width="190" height="24" fill="#c2255c"/>
+<text x="730" y="1187" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">ISOLATED 5 V PSU</text>
+<text x="735" y="1212" font-size="10" font-weight="normal" fill="#555" text-anchor="start">≥ 1 A · HLK-5M05 or USB charger</text>
+<text x="735" y="1226" font-size="10" font-weight="normal" fill="#888" text-anchor="start">never a capacitive dropper</text>
+<text x="778" y="1164" font-size="14" font-weight="bold" fill="#e64980" text-anchor="middle">+</text>
+<text x="852" y="1164" font-size="14" font-weight="bold" fill="#2b2b2b" text-anchor="middle">−</text>
+<circle cx="790" cy="1170" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="840" cy="1170" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="904" y="134" width="230" height="975" fill="#000" opacity="0.07"/>
+<rect x="900" y="130" width="230" height="975" fill="#fff" stroke="#2b2b2b" stroke-width="1.4"/>
+<rect x="900" y="130" width="230" height="24" fill="#2b8a3e"/>
+<text x="910" y="147" font-size="12" font-weight="bold" fill="#fff" text-anchor="start">ESP32-S3-DEVKITC-1</text>
+<text x="1120" y="176" font-size="10" font-weight="normal" fill="#555" text-anchor="end">N8R8 · 8 MB flash / 8 MB PSRAM</text>
+<circle cx="900" cy="215" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="219" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">3V3</text>
+<rect x="980" y="207" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="218" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-1</text>
+<circle cx="900" cy="245" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="249" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO4</text>
+<rect x="980" y="237" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="248" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-4</text>
+<circle cx="900" cy="275" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="279" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO5</text>
+<rect x="980" y="267" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="278" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-5</text>
+<circle cx="900" cy="600" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="604" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO6</text>
+<rect x="980" y="592" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="603" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-6</text>
+<circle cx="900" cy="735" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="739" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO17</text>
+<rect x="980" y="727" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="738" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-10</text>
+<circle cx="900" cy="765" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="769" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO18</text>
+<rect x="980" y="757" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="768" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-11</text>
+<circle cx="900" cy="890" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="894" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO8</text>
+<rect x="980" y="882" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="893" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-12</text>
+<circle cx="900" cy="920" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="924" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO9</text>
+<rect x="980" y="912" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="923" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-15</text>
+<circle cx="900" cy="1015" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="1019" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GPIO1</text>
+<rect x="980" y="1007" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="1018" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J3-4</text>
+<circle cx="900" cy="1045" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="1049" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">5V</text>
+<rect x="980" y="1037" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="1048" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-21</text>
+<circle cx="900" cy="1075" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="912" y="1079" font-size="12" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GND</text>
+<rect x="980" y="1067" width="40" height="15" rx="7" fill="#d3f9d8"/>
+<text x="1000" y="1078" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">J1-22</text>
+<rect x="1030" y="400" width="88" height="120" fill="#f4fbf5" stroke="#b2f2bb"/>
+<text x="1074" y="418" font-size="9" font-weight="bold" fill="#2b8a3e" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">HEADERS</text>
+<text x="1074" y="434" font-size="9" font-weight="normal" fill="#555" text-anchor="middle">J1 = left row</text>
+<text x="1074" y="447" font-size="9" font-weight="normal" fill="#555" text-anchor="middle">J3 = right row</text>
+<text x="1074" y="463" font-size="9" font-weight="normal" fill="#555" text-anchor="middle">pin 1 = end</text>
+<text x="1074" y="476" font-size="9" font-weight="normal" fill="#555" text-anchor="middle">away from USB</text>
+<text x="1074" y="495" font-size="9" font-weight="normal" fill="#555" text-anchor="middle">RGB LED: GPIO48</text>
+<text x="1074" y="508" font-size="9" font-weight="normal" fill="#888" text-anchor="middle">(v1.1: GPIO38)</text>
+<text x="1015" y="1094" font-size="10" font-weight="normal" fill="#555" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">http://smartbrew.local</text>
+<rect x="1130" y="548" width="26" height="24" rx="5" fill="#adb5bd" stroke="#2b2b2b"/>
+<text x="1164" y="556" font-size="11" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">USB-C</text>
+<text x="1164" y="570" font-size="9" font-weight="normal" fill="#666" text-anchor="start">flash + console</text>
+<text x="1164" y="583" font-size="9" font-weight="normal" fill="#666" text-anchor="start">PSU and USB</text>
+<text x="1164" y="595" font-size="9" font-weight="normal" fill="#666" text-anchor="start">together only if</text>
+<text x="1164" y="607" font-size="9" font-weight="normal" fill="#666" text-anchor="start">the board has a</text>
+<text x="1164" y="619" font-size="9" font-weight="normal" fill="#666" text-anchor="start">5 V diode</text>
+<path d="M700,215 L900,215" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M700,215 L900,215" fill="none" stroke="#fab005" stroke-width="3.2" stroke-linecap="round"/>
+<text x="708" y="207" font-size="10" font-weight="normal" fill="#b07c00" text-anchor="start" font-style="italic">3.3 V, not 5 V</text>
+<path d="M700,245 L900,245" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M700,245 L900,245" fill="none" stroke="#37b24d" stroke-width="3.2" stroke-linecap="round"/>
+<text x="708" y="238" font-size="10" font-weight="normal" fill="#37b24d" text-anchor="start" font-style="italic">pulses in</text>
+<path d="M700,275 L900,275" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M700,275 L900,275" fill="none" stroke="#ae3ec9" stroke-width="3.2" stroke-linecap="round"/>
+<text x="708" y="268" font-size="10" font-weight="normal" fill="#ae3ec9" text-anchor="start" font-style="italic">gate drive out</text>
+<path d="M700,330 L840,330" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M700,330 L840,330" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<text x="708" y="322" font-size="10" font-weight="normal" fill="#666" text-anchor="start" font-style="italic">F-F jumpers</text>
+<path d="M790,1045 L900,1045" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M790,1045 L900,1045" fill="none" stroke="#e64980" stroke-width="3.2" stroke-linecap="round"/>
+<path d="M840,1075 L900,1075" fill="none" stroke="#fbfaf6" stroke-width="8.2"/>
+<path d="M840,1075 L900,1075" fill="none" stroke="#343a40" stroke-width="3.2" stroke-linecap="round"/>
+<circle cx="700" cy="215" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="700" cy="245" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="700" cy="275" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<circle cx="700" cy="330" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<rect x="810.5" y="210.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 815 215)"/>
+<rect x="810.5" y="855.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 815 860)"/>
+<rect x="835.5" y="325.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 330)"/>
+<rect x="835.5" y="640.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 645)"/>
+<rect x="835.5" y="785.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 790)"/>
+<rect x="835.5" y="945.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 950)"/>
+<rect x="835.5" y="970.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 975)"/>
+<rect x="835.5" y="1070.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 1075)"/>
+<rect x="835.5" y="1105.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 840 1110)"/>
+<rect x="785.5" y="1040.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 790 1045)"/>
+<rect x="785.5" y="1135.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 790 1140)"/>
+<circle cx="345" cy="215" r="10" fill="#2b2b2b"/>
+<text x="345" y="219" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">21</text>
+<circle cx="345" cy="260" r="10" fill="#2b2b2b"/>
+<text x="345" y="264" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">21</text>
+<circle cx="395" cy="300" r="10" fill="#2b2b2b"/>
+<text x="395" y="304" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">22</text>
+<circle cx="395" cy="340" r="10" fill="#2b2b2b"/>
+<text x="395" y="344" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">22</text>
+<circle cx="230" cy="428" r="10" fill="#2b2b2b"/>
+<text x="230" y="432" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">23</text>
+<circle cx="440" cy="600" r="10" fill="#2b2b2b"/>
+<text x="440" y="604" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">7</text>
+<circle cx="440" cy="645" r="10" fill="#2b2b2b"/>
+<text x="440" y="649" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">6</text>
+<circle cx="750" cy="600" r="10" fill="#2b2b2b"/>
+<text x="750" y="604" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">4</text>
+<circle cx="740" cy="645" r="10" fill="#2b2b2b"/>
+<text x="740" y="649" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">5</text>
+<circle cx="745" cy="860" r="10" fill="#2b2b2b"/>
+<text x="745" y="864" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">13</text>
+<circle cx="875" cy="890" r="10" fill="#2b2b2b"/>
+<text x="875" y="894" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">15</text>
+<circle cx="875" cy="920" r="10" fill="#2b2b2b"/>
+<text x="875" y="924" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">16</text>
+<circle cx="760" cy="962" r="10" fill="#2b2b2b"/>
+<text x="760" y="966" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">14</text>
+<circle cx="343" cy="928" r="10" fill="#2b2b2b"/>
+<text x="343" y="932" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">10</text>
+<circle cx="412" cy="1060" r="10" fill="#2b2b2b"/>
+<text x="412" y="1064" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">11</text>
+<circle cx="455" cy="905" r="10" fill="#2b2b2b"/>
+<text x="455" y="909" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">12</text>
+<circle cx="600" cy="1015" r="10" fill="#2b2b2b"/>
+<text x="600" y="1019" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">12</text>
+<circle cx="560" cy="1140" r="10" fill="#2b2b2b"/>
+<text x="560" y="1144" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">8</text>
+<circle cx="560" cy="1110" r="10" fill="#2b2b2b"/>
+<text x="560" y="1114" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">9</text>
+<circle cx="785" cy="215" r="10" fill="#2b2b2b"/>
+<text x="785" y="219" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">17</text>
+<circle cx="870" cy="215" r="10" fill="#2b2b2b"/>
+<text x="870" y="219" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
+<circle cx="875" cy="245" r="10" fill="#2b2b2b"/>
+<text x="875" y="249" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">19</text>
+<circle cx="875" cy="275" r="10" fill="#2b2b2b"/>
+<text x="875" y="279" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">20</text>
+<circle cx="785" cy="330" r="10" fill="#2b2b2b"/>
+<text x="785" y="334" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">18</text>
+<circle cx="870" cy="1045" r="10" fill="#2b2b2b"/>
+<text x="870" y="1049" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">1</text>
+<circle cx="870" cy="1075" r="10" fill="#2b2b2b"/>
+<text x="870" y="1079" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+<line x1="36" y1="1254" x2="1244" y2="1254" stroke="#2b2b2b" stroke-width="1"/>
+<text x="40" y="1276" font-size="14" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">WIRE LIST</text>
+<text x="140" y="1276" font-size="11" font-weight="normal" fill="#777" text-anchor="start" font-style="italic">from → to (tag = checklist row)</text>
+<circle cx="54" cy="1302" r="10" fill="#2b2b2b"/>
+<text x="54" y="1306" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">1</text>
+<text x="72" y="1306" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">PSU + → 5 V rail → DevKit 5V</text>
+<circle cx="54" cy="1326" r="10" fill="#2b2b2b"/>
+<text x="54" y="1330" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+<text x="72" y="1330" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">PSU − → GND rail → DevKit GND</text>
+<circle cx="54" cy="1350" r="10" fill="#2b2b2b"/>
+<text x="54" y="1354" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">3</text>
+<text x="72" y="1354" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">DevKit 3V3 → 3V3 rail</text>
+<circle cx="54" cy="1374" r="10" fill="#2b2b2b"/>
+<text x="54" y="1378" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">4</text>
+<text x="72" y="1378" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">GPIO6 → R3 330 Ω → U3 pin 1</text>
+<circle cx="54" cy="1398" r="10" fill="#2b2b2b"/>
+<text x="54" y="1402" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">5</text>
+<text x="72" y="1402" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">U3 pin 2 → GND rail</text>
+<circle cx="54" cy="1422" r="10" fill="#2b2b2b"/>
+<text x="54" y="1426" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">6</text>
+<text x="72" y="1426" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">U3 pin 3 → brew button B</text>
+<circle cx="54" cy="1446" r="10" fill="#2b2b2b"/>
+<text x="54" y="1450" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">7</text>
+<text x="72" y="1450" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">U3 pin 4 → brew button A</text>
+<circle cx="54" cy="1470" r="10" fill="#2b2b2b"/>
+<text x="54" y="1474" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">8</text>
+<text x="72" y="1474" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Transducer red → 5 V rail</text>
+<circle cx="354" cy="1302" r="10" fill="#2b2b2b"/>
+<text x="354" y="1306" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">9</text>
+<text x="372" y="1306" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Transducer black → GND rail</text>
+<circle cx="354" cy="1326" r="10" fill="#2b2b2b"/>
+<text x="354" y="1330" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">10</text>
+<text x="372" y="1330" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Transducer OUT → R1 10 kΩ → junction</text>
+<circle cx="354" cy="1350" r="10" fill="#2b2b2b"/>
+<text x="354" y="1354" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">11</text>
+<text x="372" y="1354" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Junction → R2 20 kΩ → GND</text>
+<circle cx="354" cy="1374" r="10" fill="#2b2b2b"/>
+<text x="354" y="1378" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">12</text>
+<text x="372" y="1378" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Junction → ADS1115 AIN0 and GPIO1</text>
+<circle cx="354" cy="1398" r="10" fill="#2b2b2b"/>
+<text x="354" y="1402" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">13</text>
+<text x="372" y="1402" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">ADS1115 VDD → 3V3 rail</text>
+<circle cx="354" cy="1422" r="10" fill="#2b2b2b"/>
+<text x="354" y="1426" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">14</text>
+<text x="372" y="1426" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">ADS1115 GND and ADDR → GND rail</text>
+<circle cx="354" cy="1446" r="10" fill="#2b2b2b"/>
+<text x="354" y="1450" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">15</text>
+<text x="372" y="1450" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">ADS1115 SDA → GPIO8</text>
+<circle cx="354" cy="1470" r="10" fill="#2b2b2b"/>
+<text x="354" y="1474" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">16</text>
+<text x="372" y="1474" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">ADS1115 SCL → GPIO9</text>
+<circle cx="654" cy="1302" r="10" fill="#2b2b2b"/>
+<text x="654" y="1306" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">17</text>
+<text x="672" y="1306" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">RobotDyn VCC → 3V3 rail</text>
+<circle cx="654" cy="1326" r="10" fill="#2b2b2b"/>
+<text x="654" y="1330" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">18</text>
+<text x="672" y="1330" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">RobotDyn GND → GND rail</text>
+<circle cx="654" cy="1350" r="10" fill="#2b2b2b"/>
+<text x="654" y="1354" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">19</text>
+<text x="672" y="1354" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">RobotDyn Z-C → GPIO4</text>
+<circle cx="654" cy="1374" r="10" fill="#2b2b2b"/>
+<text x="654" y="1378" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">20</text>
+<text x="672" y="1378" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">RobotDyn PSM/DIM → GPIO5</text>
+<circle cx="654" cy="1398" r="10" fill="#2b2b2b"/>
+<text x="654" y="1402" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">21</text>
+<text x="672" y="1402" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Machine pump wires → AC-IN L, N  (mains)</text>
+<circle cx="654" cy="1422" r="10" fill="#2b2b2b"/>
+<text x="654" y="1426" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">22</text>
+<text x="672" y="1426" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">LOAD L, N → pump A, B  (mains)</text>
+<circle cx="654" cy="1446" r="10" fill="#2b2b2b"/>
+<text x="654" y="1450" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">23</text>
+<text x="672" y="1450" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Snubber across the pump terminals</text>
+<circle cx="654" cy="1470" r="10" fill="#2b2b2b"/>
+<text x="654" y="1474" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">—</text>
+<text x="672" y="1474" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">Optional display: GPIO17 → RX, GPIO18 → TX</text>
+<rect x="944" y="1262" width="300" height="130" fill="#fff" stroke="#2b2b2b" stroke-width="1"/>
+<text x="954" y="1280" font-size="10" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">COLOURS</text>
+<path d="M956,1295 L978,1295" fill="none" stroke="#d9480f" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1299" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">switched live</text>
+<path d="M956,1308 L978,1308" fill="none" stroke="#f59f00" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1312" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">live to pump</text>
+<path d="M956,1321 L978,1321" fill="none" stroke="#3b5bdb" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1325" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">neutral</text>
+<path d="M956,1334 L978,1334" fill="none" stroke="#e64980" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1338" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">5 V</text>
+<path d="M956,1347 L978,1347" fill="none" stroke="#fab005" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1351" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">3.3 V</text>
+<path d="M956,1360 L978,1360" fill="none" stroke="#343a40" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1364" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">GND</text>
+<path d="M956,1373 L978,1373" fill="none" stroke="#37b24d" stroke-width="3" stroke-linecap="round"/>
+<text x="986" y="1377" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">zero-cross</text>
+<path d="M1101,1295 L1123,1295" fill="none" stroke="#ae3ec9" stroke-width="3" stroke-linecap="round"/>
+<text x="1131" y="1299" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">gate (PSM)</text>
+<path d="M1101,1308 L1123,1308" fill="none" stroke="#1098ad" stroke-width="3" stroke-linecap="round"/>
+<text x="1131" y="1312" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">button trigger</text>
+<path d="M1101,1321 L1123,1321" fill="none" stroke="#f06595" stroke-width="3" stroke-linecap="round"/>
+<text x="1131" y="1325" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">I²C SDA</text>
+<path d="M1101,1334 L1123,1334" fill="none" stroke="#94d82d" stroke-width="3" stroke-linecap="round"/>
+<text x="1131" y="1338" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">I²C SCL</text>
+<path d="M1101,1347 L1123,1347" fill="none" stroke="#9c6644" stroke-width="3" stroke-linecap="round"/>
+<text x="1131" y="1351" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">pressure</text>
+<path d="M1101,1360 L1123,1360" fill="none" stroke="#748ffc" stroke-width="3" stroke-linecap="round" stroke-dasharray="8 5"/>
+<text x="1131" y="1364" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">UART, optional</text>
+<path d="M1101,1373 L1123,1373" fill="none" stroke="#868e96" stroke-width="3" stroke-linecap="round" stroke-dasharray="8 5"/>
+<text x="1131" y="1377" font-size="10" font-weight="normal" fill="#2b2b2b" text-anchor="start">machine button</text>
+<rect x="944" y="1400" width="300" height="200" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<line x1="944" y1="1458" x2="1244" y2="1458" stroke="#2b2b2b"/>
+<text x="956" y="1426" font-size="15" font-weight="bold" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">SMARTBREW CONTROLLER</text>
+<text x="956" y="1446" font-size="12" font-weight="normal" fill="#555" text-anchor="start">DIY wiring · breakout modules</text>
+<text x="956" y="1480" font-size="9" font-weight="bold" fill="#888" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">BOARD</text>
+<text x="1014" y="1480" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">ESP32-S3-DevKitC-1</text>
+<text x="956" y="1500" font-size="9" font-weight="bold" fill="#888" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">PINS</text>
+<text x="1014" y="1500" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">include/pins.h</text>
+<text x="956" y="1520" font-size="9" font-weight="bold" fill="#888" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">MAINS</text>
+<text x="1014" y="1520" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">110–120 V 60 Hz / 220–240 V 50 Hz</text>
+<text x="956" y="1540" font-size="9" font-weight="bold" fill="#888" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">GUIDE</text>
+<text x="1014" y="1540" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">docs/Hardware.md</text>
+<text x="956" y="1560" font-size="9" font-weight="bold" fill="#888" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">SOURCE</text>
+<text x="1014" y="1560" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace">tools/gen_wiring_svg.py</text>
+<line x1="1004" y1="1458" x2="1004" y2="1600" stroke="#ccc"/>
+<g>
+<rect x="55.5" y="1582.5" width="9" height="9" fill="#2b2b2b" transform="rotate(45 60 1587)"/>
+<text x="74" y="1591" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">= wires joined</text>
+<circle cx="190" cy="1587" r="4" fill="#fff" stroke="#2b2b2b" stroke-width="1.5"/>
+<text x="200" y="1591" font-size="11" font-weight="normal" fill="#2b2b2b" text-anchor="start">= module pin / terminal</text>
+<text x="370" y="1591" font-size="11" font-weight="normal" fill="#555" text-anchor="start" font-style="italic">Wires crossing a rail without a ◆ are not connected to it.</text>
+</g>
+</svg>
