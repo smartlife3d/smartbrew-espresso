@@ -1128,6 +1128,68 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         sendJson(r, "{\"ok\":true,\"status\":\"started\"}");
     });
 
+    // ---- OTA from a GitHub release channel ("production" or "beta") --------------------------------
+    // GET  /api/v1/ota/release          -> state of the last check and of any running update
+    // POST /api/v1/ota/release/check    channel=production|beta  -> start a check (poll the GET)
+    // POST /api/v1/ota/release/install  channel=production|beta  -> check again, then flash
+    http->on("/api/v1/ota/release", HTTP_GET, [](AsyncWebServerRequest* r) {
+        const ReleaseCheck st = g_ota.releaseState();
+        const ReleaseInfo& ri = g_ota.release();
+        const OtaResult res = g_ota.result();
+        StaticJsonDocument<768> d;
+        d["current"] = SB_FW_VERSION;
+        d["build"] = SB_BUILD_REV;
+        d["repo"] = SB_OTA_REPO;
+        d["check"] = st == ReleaseCheck::CHECKING ? "checking" : st == ReleaseCheck::DONE ? "done"
+                   : st == ReleaseCheck::ERROR ? "error" : "idle";
+        if (st == ReleaseCheck::DONE) {
+            d["channel"] = ri.tag;
+            d["name"] = ri.name;
+            d["asset"] = ri.assetName;
+            d["size"] = ri.size;
+            d["updated"] = ri.updatedAt;
+            d["updateAvailable"] = ri.updateAvailable;
+        } else if (st == ReleaseCheck::ERROR) {
+            d["err"] = g_ota.releaseError();
+        }
+        d["update"] = res == OtaResult::RUNNING ? "running" : res == OtaResult::OK ? "ok"
+                    : res == OtaResult::ERROR ? "error" : "idle";
+        d["written"] = g_ota.written();
+        if (res == OtaResult::ERROR) d["updateErr"] = g_ota.lastError();
+        String out;
+        serializeJson(d, out);
+        sendJson(r, out);
+    });
+    for (const bool install : {false, true}) {
+        http->on(install ? "/api/v1/ota/release/install" : "/api/v1/ota/release/check", HTTP_POST,
+                 [install](AsyncWebServerRequest* r) {
+            if (originRejected(r)) return;
+            const String ch = r->hasArg("channel") ? r->arg("channel") : String("production");
+            if (ch != "production" && ch != "beta") {
+                sendJson(r, "{\"ok\":false,\"err\":\"channel must be production or beta\"}", 400);
+                return;
+            }
+            if (!g_ota.tryBeginReleaseJob()) {
+                sendJson(r, "{\"ok\":false,\"err\":\"OTA busy\"}", 409);
+                return;
+            }
+            struct Job { OtaChannel ch; bool install; };
+            auto* j = new Job{ch == "beta" ? OtaChannel::BETA : OtaChannel::PRODUCTION, install};
+            if (xTaskCreatePinnedToCore([](void* arg) {
+                    auto* job = static_cast<Job*>(arg);
+                    if (job->install) g_ota.installRelease(job->ch);
+                    else              g_ota.checkRelease(job->ch);
+                    delete job;
+                    vTaskDelete(nullptr);
+                }, "ota_rel", 16384, j, 1, nullptr, 0) != pdPASS) {
+                delete j;
+                g_ota.finishCheck(false, "no memory for update task");
+                sendJson(r, "{\"ok\":false,\"err\":\"no memory\"}", 500);
+                return;
+            }
+            sendJson(r, "{\"ok\":true,\"status\":\"started\"}");
+        });
+    }
     // Upload firmware binary directly from browser
     http->on("/api/v1/ota/upload", HTTP_POST,
         [](AsyncWebServerRequest* req) {

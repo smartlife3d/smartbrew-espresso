@@ -2965,10 +2965,21 @@ button:disabled,
             <span class="setting-group-title">Firmware Update (OTA)</span>
             <div class="setting-row">
               <span class="setting-label">Upload firmware.bin<span class="setting-hint">Power stage safely disarms during flash</span></span>
-              <input type="file" id="ota-file" accept=".bin" style="font-size:11px; color:var(--text-muted);">
+              <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                <input type="file" id="ota-file" accept=".bin" style="font-size:11px; color:var(--text-muted); min-width:0; max-width:180px;">
+                <button class="action-btn" id="btn-flash-ota" style="flex-shrink:0;">Flash Firmware</button>
+              </div>
             </div>
-            <div style="display:flex; justify-content:flex-end;">
-              <button class="action-btn" id="btn-flash-ota">Flash Firmware</button>
+            <div class="setting-row">
+              <span class="setting-label">Update from GitHub<span class="setting-hint" id="ota-rel-status">Check the latest release for a channel</span></span>
+              <select id="ota-channel" class="num-input" style="width:auto;">
+                <option value="production">Production</option>
+                <option value="beta">Beta</option>
+              </select>
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+              <button class="action-btn" id="btn-ota-check">Check for Update</button>
+              <button class="action-btn" id="btn-ota-install" disabled>Install</button>
             </div>
           </div>
         </div>
@@ -9022,6 +9033,71 @@ for (let s = 1; s <= samples; s++) {
       }).catch(e => alert("Upload failed: " + e));
   };
 
+  // ---- Update from a GitHub release channel (production / beta) ----
+  function otaRelStatus(t) { $("ota-rel-status").textContent = t; }
+  function otaRelPoll(onDone) {
+    fetch("/api/v1/ota/release").then(r => r.json()).then(s => {
+      if (s.check === "checking") { setTimeout(() => otaRelPoll(onDone), 700); return; }
+      onDone(s);
+    }).catch(() => setTimeout(() => otaRelPoll(onDone), 1500));
+  }
+  function otaRelPost(path) {
+    const fd = new FormData();
+    fd.append("channel", $("ota-channel").value);
+    return fetch(path, { method: "POST", body: fd }).then(r => r.json());
+  }
+  $("ota-channel").onchange = () => {
+    $("btn-ota-install").disabled = true;
+    otaRelStatus("Check the latest release for a channel");
+  };
+  $("btn-ota-check").onclick = () => {
+    $("btn-ota-install").disabled = true;
+    otaRelStatus("Checking GitHub…");
+    otaRelPost("/api/v1/ota/release/check").then(j => {
+      if (!j.ok) { otaRelStatus(j.err || "Check failed"); return; }
+      otaRelPoll(s => {
+        if (s.check !== "done") { otaRelStatus(s.err || "Check failed"); return; }
+        const kb = Math.round(s.size / 1024);
+        const when = (s.updated || "").replace("T", " ").replace("Z", " UTC");
+        otaRelStatus(`${s.channel}: ${s.name || s.asset} (${kb} KB, ${when}) - ` +
+          (s.updateAvailable ? "new build available" : "already installed") +
+          `. Running ${s.current}`);
+        $("btn-ota-install").disabled = false;
+      });
+    }).catch(e => otaRelStatus("Check failed: " + e));
+  };
+  $("btn-ota-install").onclick = () => {
+    const ch = $("ota-channel").value;
+    if (!confirm(`Download and flash the latest ${ch} firmware? Pump will be disarmed.`)) return;
+    $("btn-ota-install").disabled = true;
+    $("btn-ota-check").disabled = true;
+    otaRelStatus("Starting update…");
+    otaRelPost("/api/v1/ota/release/install").then(j => {
+      if (!j.ok) throw new Error(j.err || "could not start");
+      showToast("Downloading firmware… Do not power off!");
+      let lost = 0;
+      const tick = () => {
+        fetch("/api/v1/ota/release").then(r => r.json()).then(s => {
+          lost = 0;
+          if (s.check === "error") { throw new Error(s.err); }
+          if (s.update === "error") { throw new Error(s.updateErr || "update failed"); }
+          if (s.update === "ok") { otaRelStatus("Flash complete, controller rebooting…"); setTimeout(() => location.reload(), 8000); return; }
+          if (s.update === "running") otaRelStatus(`Flashing… ${Math.round(s.written / 1024)} KB`);
+          setTimeout(tick, 700);
+        }).catch(e => {
+          // The controller drops off the network while it reboots into the new image.
+          if (e instanceof TypeError && ++lost > 3) { setTimeout(() => location.reload(), 8000); return; }
+          if (e instanceof TypeError) { setTimeout(tick, 1000); return; }
+          otaRelStatus("Update failed: " + e.message);
+          $("btn-ota-check").disabled = false;
+        });
+      };
+      tick();
+    }).catch(e => {
+      otaRelStatus("Update failed: " + e.message);
+      $("btn-ota-check").disabled = false;
+    });
+  };
   // ==========================================================================
   // Primary Control Button & Actions
   // ==========================================================================

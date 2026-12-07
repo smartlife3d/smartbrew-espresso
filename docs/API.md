@@ -128,6 +128,9 @@ What these commands do on the machine is described in [Operation.md](Operation.m
 | POST | `/api/v1/ota/upload` | Multipart upload of a firmware image. Plain-text reply `OK` (then reboot after 500 ms) or HTTP 500 with the error. |
 | POST | `/api/v1/ota/github` | `url` (default: the `otaGitHubUrl` key). Starts an HTTPS pull in the background. 409 if an update is running. |
 | POST | `/api/v1/ota/abort` | Abort a running update. |
+| GET | `/api/v1/ota/release` | State of the last release check (`check`: `idle`, `checking`, `done`, `error`; on `done`: `channel`, `name`, `asset`, `size`, `updated`, `updateAvailable`) and of the update (`update`: `idle`, `running`, `ok`, `error`; `written` bytes). Also `current` firmware version and `repo`. |
+| POST | `/api/v1/ota/release/check` | `channel` = `production` (default) or `beta`. Starts a background check of the GitHub release tagged with that name. 409 if busy. |
+| POST | `/api/v1/ota/release/install` | `channel` as above. Checks again, downloads the release's `firmware.bin` and flashes it. 409 if busy. |
 
 ### Bench-only routes (`SB_BENCH` builds only)
 

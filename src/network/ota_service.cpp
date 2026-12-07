@@ -13,11 +13,34 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <WiFi.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 
 // -------------------------------------------------------------------------------------------------
+// The precompiled Arduino IDF is built with CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: every mbedTLS
+// buffer comes from internal RAM. A TLS session needs two ~16 KB record buffers plus the
+// handshake state, and with Wi-Fi, BLE and the web server running the largest free internal block
+// is ~31 KB, so the GitHub handshake failed with "SSL - Memory allocation failed". Large buffers
+// go to PSRAM instead (the S3 crypto DMA can reach it); small ones stay internal for speed.
+// heap_caps_free() releases either kind, so buffers allocated before the switch are still safe.
+static void* tlsCalloc(size_t n, size_t size) {
+    const size_t bytes = n * size;
+    if (size && bytes / size != n) return nullptr;
+    void* p = nullptr;
+    if (bytes >= 1024) p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return p;
+}
+static void tlsFree(void* p) { heap_caps_free(p); }
+
 void OtaService::begin() {
     if (!_flashMutex) {
         _flashMutex = xSemaphoreCreateMutex();
+    }
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
     }
     SB_LOGI("OTA service ready. Hardware interlocks and mutex protection armed.");
 }
@@ -347,6 +370,141 @@ bool OtaService::updateFromUrl(const char* url) {
     }
     http.end();
     return false;
+}
+
+// -------------------------------------------------------------------------------------------------
+//  GitHub release channels
+//
+//  The release for a channel is looked up by tag: GET /repos/<repo>/releases/tags/<channel>.
+//  A re-pointed tag keeps its name, so "is there something new" compares the firmware asset's id
+//  and updated_at with the pair saved in NVS (namespace "ota") after the last successful install.
+// -------------------------------------------------------------------------------------------------
+namespace {
+constexpr const char* kNvsNs = "ota";
+
+void loadInstalledMarker(OtaChannel ch, String& id, String& updated) {
+    Preferences p;
+    if (!p.begin(kNvsNs, true)) return;
+    id      = p.getString(ch == OtaChannel::BETA ? "bId" : "pId", "");
+    updated = p.getString(ch == OtaChannel::BETA ? "bUp" : "pUp", "");
+    p.end();
+}
+
+void saveInstalledMarker(OtaChannel ch, const ReleaseInfo& r) {
+    Preferences p;
+    if (!p.begin(kNvsNs, false)) return;
+    const bool b = (ch == OtaChannel::BETA);
+    p.putString(b ? "bId" : "pId", r.assetId);
+    p.putString(b ? "bUp" : "pUp", r.updatedAt);
+    p.end();
+}
+}  // namespace
+
+bool OtaService::tryBeginReleaseJob() {
+    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING) return false;
+    ReleaseCheck expected = _relState.load(std::memory_order_acquire);
+    if (expected == ReleaseCheck::CHECKING) return false;
+    return _relState.compare_exchange_strong(expected, ReleaseCheck::CHECKING);
+}
+
+void OtaService::finishCheck(bool ok, const char* err) {
+    if (!ok) strlcpy(_relError, err ? err : "check failed", sizeof(_relError));
+    _relState.store(ok ? ReleaseCheck::DONE : ReleaseCheck::ERROR, std::memory_order_release);
+}
+
+bool OtaService::checkRelease(OtaChannel channel) {
+    // The caller holds the CHECKING state (tryBeginReleaseJob()).
+    _relError[0] = '\0';
+    _rel = ReleaseInfo();
+    _rel.channel = channel;
+    strlcpy(_rel.tag, channelTag(channel), sizeof(_rel.tag));
+
+    if (WiFi.status() != WL_CONNECTED) { finishCheck(false, "not connected to Wi-Fi"); return false; }
+
+    char url[160];
+    snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/tags/%s",
+             SB_OTA_REPO, _rel.tag);
+
+    WiFiClientSecure client;
+    client.setInsecure();   // same trust model as updateFromUrl(); the image is also SHA-256 checked
+    HTTPClient http;
+    if (!http.begin(client, url)) { finishCheck(false, "bad URL"); return false; }
+    http.setUserAgent("espresso-profile-controller");   // the GitHub API rejects requests without one
+    http.addHeader("Accept", "application/vnd.github+json");
+    http.useHTTP10(true);          // no chunked encoding, so the body can be parsed from the stream
+    http.setTimeout(15000);
+    const int code = http.GET();
+    if (code != 200) {
+        char e[48];
+        if (code == 404)      snprintf(e, sizeof(e), "no \"%s\" release on GitHub", _rel.tag);
+        else if (code == 403) snprintf(e, sizeof(e), "GitHub rate limit, try later");
+        else                  snprintf(e, sizeof(e), "GitHub HTTP %d", code);
+        char tlsErr[80] = {0};
+        client.lastError(tlsErr, sizeof(tlsErr));
+        SB_LOGW("OTA release check failed: %s (%s; TLS: %s; heap %u, largest %u)", e,
+                HTTPClient::errorToString(code).c_str(), tlsErr[0] ? tlsErr : "none",
+                (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        http.end();
+        finishCheck(false, e);
+        return false;
+    }
+
+    StaticJsonDocument<512> filter;
+    filter["name"] = true;
+    filter["tag_name"] = true;
+    JsonObject fa = filter["assets"].createNestedObject();
+    fa["id"] = true;
+    fa["name"] = true;
+    fa["size"] = true;
+    fa["updated_at"] = true;
+    fa["browser_download_url"] = true;
+
+    DynamicJsonDocument doc(4096);
+    const DeserializationError jerr =
+        deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    http.end();
+    if (jerr) {
+        SB_LOGW("OTA release check: JSON error %s", jerr.c_str());
+        finishCheck(false, "unreadable GitHub reply");
+        return false;
+    }
+
+    strlcpy(_rel.name, doc["name"] | "", sizeof(_rel.name));
+    // Pick firmware.bin, or else the first .bin asset.
+    JsonObject pick;
+    for (JsonObject a : doc["assets"].as<JsonArray>()) {
+        const char* n = a["name"] | "";
+        const size_t nl = strlen(n);
+        if (strcmp(n, "firmware.bin") == 0) { pick = a; break; }
+        if (!pick && nl > 4 && strcmp(n + nl - 4, ".bin") == 0) pick = a;
+    }
+    if (pick.isNull()) { finishCheck(false, "release has no .bin asset"); return false; }
+
+    strlcpy(_rel.assetName, pick["name"] | "", sizeof(_rel.assetName));
+    strlcpy(_rel.assetUrl, pick["browser_download_url"] | "", sizeof(_rel.assetUrl));
+    strlcpy(_rel.updatedAt, pick["updated_at"] | "", sizeof(_rel.updatedAt));
+    snprintf(_rel.assetId, sizeof(_rel.assetId), "%lu", (unsigned long)(pick["id"] | 0UL));
+    _rel.size = pick["size"] | 0UL;
+    if (!_rel.assetUrl[0]) { finishCheck(false, "asset URL missing or too long"); return false; }
+
+    String instId, instUp;
+    loadInstalledMarker(channel, instId, instUp);
+    _rel.updateAvailable = (instId != _rel.assetId) || (instUp != _rel.updatedAt);
+
+    SB_LOGI("OTA release check [%s]: %s, asset %s (%u bytes, %s), update %s", _rel.tag, _rel.name,
+            _rel.assetName, (unsigned)_rel.size, _rel.updatedAt,
+            _rel.updateAvailable ? "available" : "not needed");
+    finishCheck(true, nullptr);
+    return true;
+}
+
+bool OtaService::installRelease(OtaChannel channel) {
+    if (!checkRelease(channel)) return false;
+    const ReleaseInfo info = _rel;   // updateFromUrl() takes seconds; keep a stable copy
+    // The check state returns to DONE; the install itself is reported through result().
+    if (!updateFromUrl(info.assetUrl)) return false;
+    saveInstalledMarker(channel, info);   // the reboot is scheduled 500 ms out
+    return true;
 }
 
 OtaService g_ota;

@@ -181,8 +181,18 @@ The controller stops any shot and disables the pump driver before the first flas
 written, writes the inactive app slot, and restarts. The new image marks itself good after its
 control loop has run cleanly for 30 s; if it resets before that, the bootloader returns to the
 previous image. An upload that stalls for more than 30 s is aborted and the pump driver is
-re-enabled. OTA only replaces the firmware, so the ledger and profiles stay. The REST endpoints,
-including the URL-based update, are listed in [API.md](API.md).
+re-enabled. OTA only replaces the firmware, so the ledger and profiles stay.
+
+### Updating from a GitHub release
+
+In the same card, pick **Production** or **Beta**, press **Check for Update**, then **Install**.
+The controller reads the GitHub release whose tag is `production` or `beta` in
+`smartlife3d/smartbrew-espresso` (override with `-DSB_OTA_REPO="\"owner/name\""`), and
+downloads its `firmware.bin` (or, failing that, its first `.bin` asset). It needs Wi-Fi with
+internet access. To publish a build, upload the new `firmware.bin` to that release, replacing the
+old asset. The controller compares the asset's id and update time with those saved after the last
+install, so a replaced asset shows as a new build even when the tag name is unchanged. The REST endpoints,
+including the URL-based and GitHub release updates, are listed in [API.md](API.md).
 
 ## Serial console
 
