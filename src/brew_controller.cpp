@@ -30,6 +30,11 @@ constexpr uint32_t OPEN_WIRE_WARN_INTERVAL_MS = 60000UL;
 // How long the signal must be good before the notice is considered over. An unconnected input
 // floats across the open-wire threshold, so a single good sample proves nothing.
 constexpr uint32_t OPEN_WIRE_CLEAR_MS = 5000UL;
+// ---- startup pressure blanking (see BrewController::_pBlankActive) -----------------------------
+// The control path reads 0 bar from the moment the shot reaches BREWING until the transducer falls
+// below the release level, or for this long at most.
+constexpr float    SB_PBLANK_RELEASE_BAR = 0.5f;
+constexpr uint32_t SB_PBLANK_MAX_MS      = 1500UL;
 
 // ---- pre-brew gate ------------------------------------------------------------------------------
 // The settle delay between "every hardware check passed" and "the brew actually starts". It gives
@@ -736,9 +741,13 @@ void BrewController::beginShotRun(uint32_t now, bool simulated) {
     _settle.reset();   // a new shot starts with no post-shot tail to follow
     _stoppedByWeightCutoff = false;
     _settleOutcome = WeightSettleResult::OPEN;
-    _flowRate.reset(simulated ? 0.0f : g_pressure.lastBar());
+    // The reading at this moment is the trapped line pressure (see _pBlankActive), so the rate and
+    // the PID start from 0 bar, which is what the control path sees until the blanking ends.
+    _pBlankActive  = !simulated;
+    _pBlankStartMs = 0;
+    _flowRate.reset(0.0f);
     _flowCal.reset();
-    g_pid.reset(simulated ? 0.0f : g_pressure.lastBar());
+    g_pid.reset(0.0f);
     g_pid.clearManual();
     if (simulated) {
         char simProfName[SB_PROFILE_NAME_LEN];
@@ -1229,6 +1238,22 @@ void BrewController::tick(uint32_t nowMs) {
     //    serviceFast() here as well would sample the sensor twice per 10 ms tick.
     const float p = _simMode ? _simP : g_pressure.sampleBar();
     if (p > _peakBar) _peakBar = p;
+    // Startup blanking: the pressure the profile, the PID and the flow estimate see.
+    float pCtl = p;
+    if (_pBlankActive) {
+        if (_state == BrewState::BREWING) {
+            if (_pBlankStartMs == 0) _pBlankStartMs = now;
+            if (p < SB_PBLANK_RELEASE_BAR || (now - _pBlankStartMs) >= SB_PBLANK_MAX_MS) {
+                _pBlankActive = false;
+                _flowRate.reset(p);   // no rate step from the 0 bar the loop was fed
+                SB_LOGI("[BREW] Startup pressure blanking ended after %lu ms (%.2f bar)",
+                        (unsigned long)(now - _pBlankStartMs), p);
+            }
+        } else if (_state == BrewState::IDLE) {
+            _pBlankActive = false;
+        }
+        if (_pBlankActive) pCtl = 0.0f;
+    }
 
     const float weightG = _simMode ? _simW : (_simWeightOverride ? _simWeightG : g_scale.grams());
     const bool  lockout = (now - _shotStartMs) < ((uint32_t)g_config.cfg().scaleLockoutSec * 1000UL) ||
@@ -1392,7 +1417,7 @@ void BrewController::tick(uint32_t nowMs) {
     // Pressure rate of change for the compliance correction below: slow-filtered and dead-banded
     // (PuckFlowRate, include/pump_physics.h) so the ripple of a steady pressure cannot swing the
     // flow estimate - only a real ramp moves it.
-    const float flowDpdt = _flowRate.update(p, dt);
+    const float flowDpdt = _flowRate.update(pCtl, dt);
 
     // Update continuous filtered virtual flow (tau ~ 160 ms at 100 Hz).
     //
@@ -1404,7 +1429,7 @@ void BrewController::tick(uint32_t nowMs) {
     if (_state == BrewState::IDLE) {
         _filteredFlowVirt = 0.0f;
     } else {
-        const float pumpFlow = g_pid.virtualFlow(p, (float)g_psm.dutyPct());
+        const float pumpFlow = g_pid.virtualFlow(pCtl, (float)g_psm.dutyPct());
         const float rawVirtFlow = complianceCorrectedFlow(pumpFlow, flowDpdt,
                                                           g_config.cfg().complianceMlPerBar);
         constexpr float kFlowAlpha = 0.06f;
@@ -1682,7 +1707,7 @@ void BrewController::tick(uint32_t nowMs) {
                                      ? cupFlowMlS
                                      : _filteredFlowVirt;
 
-            const float target = g_profile.tick(p, weightG, flowMlPerSec, now);
+            const float target = g_profile.tick(pCtl, weightG, flowMlPerSec, now);
             const Phase& curPhase = g_profile.currentPhase();
 
             float duty = 0.0f;
@@ -1697,7 +1722,7 @@ void BrewController::tick(uint32_t nowMs) {
                     // (18 %/(ml/s) * target + 15 %) that ignored both the pump preset and the
                     // back-pressure, and asked 51 % for a 2 ml/s target at 6 bar where the Ulka EX5
                     // model needs 26 %.
-                    const float ffDuty = constrain(g_pid.flowFeedForward(target, p), 0.0f,
+                    const float ffDuty = constrain(g_pid.flowFeedForward(target, pCtl), 0.0f,
                                                    (float)curPhase.maxPsmPct);
                     // The proportional term trims what the model gets wrong, against the measured
                     // cup flow when a scale reports one and the puck-flow estimate otherwise.
@@ -1707,7 +1732,7 @@ void BrewController::tick(uint32_t nowMs) {
                 // Pressure limit: run the pressure loop on the limit alongside and take the lower
                 // duty, so a choking puck cannot drive the pressure past it.
                 if (curPhase.pressureLimit > 0.0f) {
-                    const float pDuty = g_pid.update(p, curPhase.pressureLimit, curPhase.maxPsmPct, dt);
+                    const float pDuty = g_pid.update(pCtl, curPhase.pressureLimit, curPhase.maxPsmPct, dt);
                     if (pDuty < duty) duty = pDuty;
                 }
             } else if (curPhase.mode == PhaseMode::POWER) {
@@ -1720,10 +1745,10 @@ void BrewController::tick(uint32_t nowMs) {
                 // behaves the same on any pump, unlike a raw power percentage).
                 uint8_t ceiling = curPhase.maxPsmPct;
                 if (curPhase.flowLimit > 0.0f) {
-                    const float limDuty = g_pid.flowFeedForward(curPhase.flowLimit, p);
+                    const float limDuty = g_pid.flowFeedForward(curPhase.flowLimit, pCtl);
                     if (limDuty < (float)ceiling) ceiling = (uint8_t)(limDuty + 0.5f);
                 }
-                duty = g_pid.update(p, target, ceiling, dt);
+                duty = g_pid.update(pCtl, target, ceiling, dt);
             }
             g_psm.setDutyPct(duty);
 
@@ -1732,8 +1757,8 @@ void BrewController::tick(uint32_t nowMs) {
             // compliance correction - in a steady state the two are the same, and the gate below
             // only lets steady ticks through.
             _flowCal.addTick(g_scale.connected() && !g_scale.stale() && !lockout && !g_pid.isManual(),
-                             p, _flowRate.filteredRate(),
-                             g_pid.virtualFlow(p, (float)g_psm.dutyPct()), cupFlowMlS);
+                             pCtl, _flowRate.filteredRate(),
+                             g_pid.virtualFlow(pCtl, (float)g_psm.dutyPct()), cupFlowMlS);
 
             // Weight cutoff (the scale was already serviced in step 3b of this cycle)
             if (g_scale.takeCutoffSignal()) {

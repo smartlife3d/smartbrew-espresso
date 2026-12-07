@@ -306,6 +306,15 @@ private:
     // ---- puck-flow estimate (F-5) ----------------------------------------------------------------
     // The pressure rate that the hydraulic compliance correction subtracts from the pump flow.
     PuckFlowRate _flowRate;
+    // ---- startup pressure blanking -------------------------------------------------------------
+    // The transducer sits at the pump outlet. At the start of a shot it still reads the thermal
+    // expansion pressure trapped behind the solenoid (up to ~11 bar) until the solenoid opens and
+    // the line vents, which takes a few hundred ms. That is not pressure at the puck, yet it would
+    // satisfy a `pressure_ge` trigger and skew the PID and flow estimate. While blanking, the
+    // control path sees 0 bar. It ends when the reading falls below SB_PBLANK_RELEASE_BAR or after
+    // SB_PBLANK_MAX_MS, whichever comes first. Safety checks and the history keep the raw value.
+    bool     _pBlankActive  = false;
+    uint32_t _pBlankStartMs = 0;   // 0 until the shot reaches BREWING
     // Pump model calibration against the scale (src/control/flow_calibration.h).
     FlowCalibration _flowCal;
     // A shot that has ended but whose ledger entry is still waiting for the tail to run out. The
