@@ -9082,7 +9082,15 @@ for (let s = 1; s <= samples; s++) {
           if (s.check === "error") { throw new Error(s.err); }
           if (s.update === "error") { throw new Error(s.updateErr || "update failed"); }
           if (s.update === "ok") { otaRelStatus("Flash complete, controller rebooting…"); setTimeout(() => location.reload(), 8000); return; }
-          if (s.update === "running") otaRelStatus(`Flashing… ${Math.round(s.written / 1024)} KB`);
+          if (s.update === "running") {
+            const wKb = Math.round(s.written / 1024);
+            if (s.size > 0) {
+              const pct = Math.min(100, Math.floor(s.written * 100 / s.size));
+              otaRelStatus(`Flashing… ${pct}% (${wKb} / ${Math.round(s.size / 1024)} KB)`);
+            } else {
+              otaRelStatus(`Flashing… ${wKb} KB`);
+            }
+          }
           setTimeout(tick, 700);
         }).catch(e => {
           // The controller drops off the network while it reboots into the new image.
