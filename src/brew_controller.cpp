@@ -1237,7 +1237,6 @@ void BrewController::tick(uint32_t nowMs) {
     //    sampleBar() takes its own reading (serviceFast) before filtering, so calling
     //    serviceFast() here as well would sample the sensor twice per 10 ms tick.
     const float p = _simMode ? _simP : g_pressure.sampleBar();
-    if (p > _peakBar) _peakBar = p;
     // Startup blanking: the pressure the profile, the PID and the flow estimate see.
     float pCtl = p;
     if (_pBlankActive) {
@@ -1254,6 +1253,9 @@ void BrewController::tick(uint32_t nowMs) {
         }
         if (_pBlankActive) pCtl = 0.0f;
     }
+    // The peak is of the pressure the shot saw, so the trapped line pressure of the startup does not
+    // count. The safety checks below keep using the raw p.
+    if (pCtl > _peakBar) _peakBar = pCtl;
 
     const float weightG = _simMode ? _simW : (_simWeightOverride ? _simWeightG : g_scale.grams());
     const bool  lockout = (now - _shotStartMs) < ((uint32_t)g_config.cfg().scaleLockoutSec * 1000UL) ||
@@ -1907,7 +1909,9 @@ void BrewController::tick(uint32_t nowMs) {
     strlcpy(t.phaseName, g_profile.phaseName(), sizeof(t.phaseName));
     strlcpy(t.profileId, g_profile.profile().id[0] ? g_profile.profile().id : "default", sizeof(t.profileId));
     strlcpy(t.profileName, g_profile.profile().name[0] ? g_profile.profile().name : "Default", sizeof(t.profileName));
-    t.pBar       = _simMode ? _simP : p;
+    // Display: the same blanked value the control path sees, so the live graph does not show the
+    // trapped line pressure as if it were pressure at the puck. The history keeps the raw reading.
+    t.pBar       = _simMode ? _simP : pCtl;
     t.pTarget    = g_profile.currentTarget();
     t.flowVirt   = _simMode ? _simF : _filteredFlowVirt;
     t.psmPct     = _simMode ? (_state == BrewState::BREWING && _simP > 0.05f ? 100 : 0) : (uint8_t)(g_psm.dutyPct() + 0.5f);
