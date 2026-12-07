@@ -9076,19 +9076,53 @@ for (let s = 1; s <= samples; s++) {
     otaRelPost("/api/v1/ota/release/install").then(j => {
       if (!j.ok) throw new Error(j.err || "could not start");
       showToast("Downloading firmware… Do not power off!");
+      // The controller drops off the network while it reboots into the new image. A browser sees
+      // that as a failed fetch, but the Android app's native proxy answers HTTP 503 {"error":
+      // "offline"} instead, so a reply without an update state counts as "controller gone" too.
+      // Once it has been gone and answers again, the new image is up and the page reloads.
       let lost = 0;
+      const MAX_LOST = 120;   // ~2 min of waiting for the controller to come back
       const tick = () => {
-        fetch("/api/v1/ota/release").then(r => r.json()).then(s => {
+        const ctl = new AbortController();
+        const to = setTimeout(() => ctl.abort(), 4000);
+        fetch("/api/v1/ota/release", { signal: ctl.signal }).then(r => {
+          clearTimeout(to);
+          return r.ok ? r.json() : Promise.reject(new TypeError("controller unreachable"));
+        }).then(s => {
+          if (!s || typeof s.update !== "string") throw new TypeError("controller unreachable");
+          if (lost > 0 && s.update !== "running" && s.update !== "error") {
+            otaRelStatus("Update installed, controller is back. Reloading…");
+            setTimeout(() => location.reload(), 1500);
+            return;
+          }
           lost = 0;
           if (s.check === "error") { throw new Error(s.err); }
           if (s.update === "error") { throw new Error(s.updateErr || "update failed"); }
           if (s.update === "ok") { otaRelStatus("Flash complete, controller rebooting…"); setTimeout(() => location.reload(), 8000); return; }
-          if (s.update === "running") otaRelStatus(`Flashing… ${Math.round(s.written / 1024)} KB`);
+          if (s.update === "running") {
+            const wKb = Math.round(s.written / 1024);
+            if (s.size > 0) {
+              const pct = Math.min(100, Math.floor(s.written * 100 / s.size));
+              otaRelStatus(pct >= 100
+                ? "Verifying the image and rebooting… (100%)"
+                : `Flashing… ${pct}% (${wKb} / ${Math.round(s.size / 1024)} KB)`);
+            } else {
+              otaRelStatus(`Flashing… ${wKb} KB`);
+            }
+          }
           setTimeout(tick, 700);
         }).catch(e => {
-          // The controller drops off the network while it reboots into the new image.
-          if (e instanceof TypeError && ++lost > 3) { setTimeout(() => location.reload(), 8000); return; }
-          if (e instanceof TypeError) { setTimeout(tick, 1000); return; }
+          clearTimeout(to);
+          if (e instanceof TypeError || (e && e.name === "AbortError")) {
+            if (++lost > MAX_LOST) {
+              otaRelStatus("The controller did not come back. Check it, then reload this page.");
+              $("btn-ota-check").disabled = false;
+              return;
+            }
+            if (lost > 2) otaRelStatus("Controller is rebooting… waiting for it to come back");
+            setTimeout(tick, 1000);
+            return;
+          }
           otaRelStatus("Update failed: " + e.message);
           $("btn-ota-check").disabled = false;
         });
@@ -9357,6 +9391,5 @@ for (let s = 1; s <= samples; s++) {
   window.fetchSystemData = fetchSystemData;
   window.fetchStatus = fetchSystemData;
   </script>
-  <script src="echo5_bridge.js"></script>
 </body>
 </html>
