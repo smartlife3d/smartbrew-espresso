@@ -459,13 +459,42 @@ bool OtaService::checkRelease(OtaChannel channel) {
     fa["updated_at"] = true;
     fa["browser_download_url"] = true;
 
+    // Read the whole reply first, then parse it from memory. ArduinoJson reads a Stream one byte
+    // at a time, and WiFiClientSecure::read() returns -1 at once when the TLS layer has no data
+    // buffered, so a slow record made the parser stop with IncompleteInput (about 3 checks in 10).
+    // This loop waits for data instead and only gives up after kBodyIdleMs without any.
+    constexpr uint32_t kBodyIdleMs = 10000;
+    constexpr size_t   kBodyMax    = 49152;   // a release reply is ~6-10 KB; cap against a runaway
+    String body;
+    body.reserve(12288);
+    {
+        WiFiClient& stream = http.getStream();
+        const int contentLen = http.getSize();   // -1 when the server did not announce one
+        uint8_t  chunk[512];
+        uint32_t lastDataMs = millis();
+        while (body.length() < kBodyMax && (millis() - lastDataMs) < kBodyIdleMs) {
+            if (contentLen > 0 && body.length() >= (size_t)contentLen) break;   // all of it, keep-alive or not
+            const int avail = stream.available();
+            if (avail > 0) {
+                const int n = stream.readBytes(chunk, avail < (int)sizeof(chunk) ? avail : (int)sizeof(chunk));
+                if (n > 0) {
+                    body.concat((const char*)chunk, (unsigned int)n);
+                    lastDataMs = millis();
+                }
+            } else if (!stream.connected()) {
+                break;   // the server closed the connection and everything is read
+            } else {
+                delay(5);
+            }
+        }
+    }
+    http.end();
     DynamicJsonDocument doc(4096);
     const DeserializationError jerr =
-        deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-    http.end();
+        deserializeJson(doc, body, DeserializationOption::Filter(filter));
     if (jerr) {
-        SB_LOGW("OTA release check: JSON error %s", jerr.c_str());
-        finishCheck(false, "unreadable GitHub reply");
+        SB_LOGW("OTA release check: JSON error %s after %u bytes", jerr.c_str(), (unsigned)body.length());
+        finishCheck(false, body.length() ? "unreadable GitHub reply" : "GitHub reply timed out");
         return false;
     }
 
