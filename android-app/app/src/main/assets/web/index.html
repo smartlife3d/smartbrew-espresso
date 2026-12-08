@@ -3323,6 +3323,27 @@ button:disabled,
     updateUI();
   }
 
+  // Display-only smoothing of the weight readout and the weight line on the chart. The scale
+  // reports in uneven bursts (a Timemore Dot often repeats a reading, then catches up by 0.3-0.5 g),
+  // and after the pump stops the cup keeps filling for a second or two. Between readings the shown
+  // value keeps rising at the measured flow, and each new reading pulls it in gently, so it climbs
+  // steadily instead of in steps. It never goes backwards and never runs ahead of the scale, so the
+  // value it settles on is exactly the scale's reading. The cutoff, the saved shot and the final
+  // yield use the scale's own readings and are not affected.
+  const WEIGHT_TAU_S = 0.35;        // pull toward the scale reading, time constant in seconds
+  const WEIGHT_SNAP_G = 0.05;       // closer than this: show the scale reading itself
+  const WEIGHT_SNAP_DROP_G = 2.0;   // a drop larger than this is a tare or a lifted cup: follow it
+  function stepDisplayWeight(prev, target, flowGs, dt) {
+    if (!(dt > 0)) return prev;
+    if (target < prev - WEIGHT_SNAP_DROP_G) return target;
+    const rate = Math.max(0, Math.min(8, flowGs || 0));
+    let v = prev + rate * dt;
+    v += (target - v) * (1 - Math.exp(-dt / WEIGHT_TAU_S));
+    if (v > target) v = target;
+    if (target - v < WEIGHT_SNAP_G) v = target;
+    if (v < prev) v = prev;
+    return v;
+  }
   function displayAnimationLoop(timestamp) {
     animLoopId = null;
     const dt = Math.min(0.1, (timestamp - lastAnimPerfMs) / 1000.0);
@@ -3362,7 +3383,7 @@ button:disabled,
       const stableWeight = (rawWeight < maxBrewWeight - 2.0) ? rawWeight : maxBrewWeight;
       smoothPressure += (currentPressure - smoothPressure) * alpha;
       smoothFlow += (currentFlow - smoothFlow) * alpha;
-      smoothWeight += (stableWeight - smoothWeight) * alpha;
+      smoothWeight = stepDisplayWeight(smoothWeight, stableWeight, currentWeightFlow, dt);
       smoothWeightFlow += (currentWeightFlow - smoothWeightFlow) * alpha;
     } else if (isFlushing) {
       smoothPressure += (currentPressure - smoothPressure) * alpha;
@@ -3373,7 +3394,14 @@ button:disabled,
       // Direct snap when idle/stopped or starting to guarantee instant zero-lag reset & tare
       smoothPressure = currentPressure;
       smoothFlow = currentFlow;
-      smoothWeight = inStartingPhase ? 0.0 : ((heldShotWeight !== null) ? heldShotWeight : currentWeight);
+      // After the stop the held yield is still climbing with the last of the coffee: let the
+      // shown value catch up smoothly instead of snapping to each raw step.
+      const idleWeightTarget = inStartingPhase ? 0.0 : ((heldShotWeight !== null) ? heldShotWeight : currentWeight);
+      const catchingUp = heldShotWeight !== null && !inStartingPhase && smoothWeight < idleWeightTarget &&
+                         (idleWeightTarget - smoothWeight) < 6.0 && smoothWeight > 0.1;
+      smoothWeight = catchingUp
+        ? stepDisplayWeight(smoothWeight, idleWeightTarget, currentWeightFlow, dt)
+        : idleWeightTarget;
       // While the post-shot weight is settling the drip rate is still meaningful, so it is kept
       // live instead of being zeroed with the rest of the held readout.
       smoothWeightFlow = (heldShotWeight !== null && !weightSettling) ? 0.0 : currentWeightFlow;
@@ -3385,6 +3413,7 @@ button:disabled,
     // 3. Render UI and chart
     const isSettling = Math.abs(smoothPressure - currentPressure) > 0.02 ||
                        Math.abs(smoothWeight - currentWeight) > 0.05 ||
+                       (heldShotWeight !== null && !isBrewing && Math.abs(smoothWeight - heldShotWeight) > 0.05) ||
                        Math.abs(smoothFlow - currentFlow) > 0.02;
 
     if (telemetryDirty || isBrewing || isFlushing || isStopping || isSettling || weightSettling) {
@@ -4149,7 +4178,7 @@ for (let s = 1; s <= samples; s++) {
     // While the post-shot weight is settling the yield is still climbing with the last of the
     // coffee, so the live drip rate is shown rather than a frozen "+0.0 g/s".
     const settling = weightSettling && heldShotWeight !== null;
-    const displayWeight = (heldShotWeight !== null && !isBrewing) ? heldShotWeight : smoothWeight;
+    const displayWeight = (heldShotWeight !== null && !isBrewing) ? Math.min(heldShotWeight, smoothWeight) : smoothWeight;
     const displayWeightFlow = (heldShotWeight !== null && !isBrewing && !settling) ? 0.0 : smoothWeightFlow;
     $("val-weight").textContent = displayWeight.toFixed(1);
     $("val-weight-flow").textContent = (heldShotWeight !== null && !isBrewing && !settling) ? "+0.0 g/s" : `+${displayWeightFlow.toFixed(1)} g/s`;
@@ -5601,14 +5630,14 @@ for (let s = 1; s <= steps; s++) {
         last.pressure = ptPressure;
         last.flow = ptFlow;
         last.cupFlow = ptCupFlow;
-        last.weight = Math.max(0, currentWeight);
+        last.weight = Math.max(0, smoothWeight);
       } else {
         chartData.push({
           time: ptTime,
           pressure: ptPressure,
           flow: ptFlow,
           cupFlow: ptCupFlow,
-          weight: Math.max(0, currentWeight)
+          weight: Math.max(0, smoothWeight)
         });
         while (chartData.length > 3600) chartData.shift();
       }
