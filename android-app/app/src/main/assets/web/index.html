@@ -3234,6 +3234,25 @@ button:disabled,
     }
   }
 
+  // Pressure exit trigger (advance the phase when the line pressure reaches the value). Only the
+  // `pressure_ge` trigger is edited here; a `pressure_le` trigger on the same phase is left alone.
+  function getPhasePressureTrigger(ph) {
+    if (!ph || !ph.transition || !Array.isArray(ph.transition.triggers)) return 0;
+    const pt = ph.transition.triggers.find(tr => tr && tr.type === "pressure_ge");
+    if (!pt) return 0;
+    const val = Number(pt.value !== undefined ? pt.value : pt.target);
+    return (!isNaN(val) && val > 0) ? val : 0;
+  }
+  function setPhasePressureTrigger(ph, val) {
+    if (!ph) return;
+    ph.transition = ph.transition || { durationSec: 5.0, logic: "OR", triggers: [] };
+    if (!Array.isArray(ph.transition.triggers)) ph.transition.triggers = [];
+    ph.transition.triggers = ph.transition.triggers.filter(tr => !(tr && tr.type === "pressure_ge"));
+    const num = parseFloat(val);
+    if (!isNaN(num) && num > 0) {
+      ph.transition.triggers.push({ type: "pressure_ge", value: Math.round(num * 10) / 10 });
+    }
+  }
   // ==========================================================================
   // Decoupled Telemetry RAF Rendering Loop (Continuous 60/120Hz Smooth VSYNC)
   // ==========================================================================
@@ -6935,6 +6954,11 @@ for (let s = 1; s <= samples; s++) {
           const wVal = parseFloat(wInp.value);
           setPhaseWeightTrigger(ph, (!isNaN(wVal) && wVal > 0) ? wVal : 0);
         }
+        const ptInp = card.querySelector(".ed-ptrig-inp");
+        if (ptInp) {
+          const ptVal = parseFloat(ptInp.value);
+          setPhasePressureTrigger(ph, (!isNaN(ptVal) && ptVal > 0) ? Math.min(15, ptVal) : 0);
+        }
         const pInp = card.querySelector(".ed-pmax-inp");
         if (pInp) {
           const pVal = parseFloat(pInp.value);
@@ -6983,6 +7007,9 @@ for (let s = 1; s <= samples; s++) {
     if (dInp && document.activeElement !== dInp) dInp.value = dur.toFixed(1);
     const wInp = card.querySelector(".ed-wtrig-inp");
     if (wInp && document.activeElement !== wInp) wInp.value = wTrig > 0 ? wTrig.toFixed(1) : "";
+    const ptInp = card.querySelector(".ed-ptrig-inp");
+    const pTrigNow = getPhasePressureTrigger(ph);
+    if (ptInp && document.activeElement !== ptInp) ptInp.value = pTrigNow > 0 ? pTrigNow.toFixed(1) : "";
     const pInp = card.querySelector(".ed-pmax-inp");
     if (pInp && document.activeElement !== pInp) pInp.value = Math.round(ph.maxPsmPct !== undefined ? Number(ph.maxPsmPct) : 100);
     const flInp = card.querySelector(".ed-flim-inp");
@@ -7178,6 +7205,7 @@ for (let s = 1; s <= samples; s++) {
       const eVal = ph.endVal !== undefined ? Number(ph.endVal) : sVal;
       const dur = (ph.transition && ph.transition.durationSec !== undefined) ? Number(ph.transition.durationSec) : 5.0;
       const wTrig = getPhaseWeightTrigger(ph);
+      const pTrig = getPhasePressureTrigger(ph);
       const curve = ph.curve || "linear";
       const mode = ph.mode || "pressure";
       const u = isFlowPhase(ph) ? " ml/s" : (mode === "power" ? "%" : "b");
@@ -7249,6 +7277,14 @@ for (let s = 1; s <= samples; s++) {
             <input type="number" step="0.5" min="0" max="200" inputmode="decimal" class="ed-step-inp ed-wtrig-inp" data-idx="${i}" value="${wTrig > 0 ? wTrig.toFixed(1) : ''}" placeholder="—">
             <span class="ed-unit-lbl">g</span>
             <button class="ed-step-btn" data-action="wtrig-inc" data-idx="${i}">+</button>
+          </div>
+          <!-- Pressure Exit Trigger Stepper & Input -->
+          <div class="ed-dur-stepper" title="Pressure Exit Trigger (advance phase when line pressure ≥ value; 0 or empty = disabled). The phase still ends at its Time if the pressure is never reached.">
+            <span class="ed-step-lbl">⚡ Stop</span>
+            <button class="ed-step-btn" data-action="ptrig-dec" data-idx="${i}">−</button>
+            <input type="number" step="0.5" min="0" max="15" inputmode="decimal" class="ed-step-inp ed-ptrig-inp" data-idx="${i}" value="${pTrig > 0 ? pTrig.toFixed(1) : ''}" placeholder="—">
+            <span class="ed-unit-lbl">bar</span>
+            <button class="ed-step-btn" data-action="ptrig-inc" data-idx="${i}">+</button>
           </div>
 
           <!-- Quick Helpers -->
@@ -7323,6 +7359,13 @@ for (let s = 1; s <= samples; s++) {
 
         if (e.target.classList.contains("ed-wtrig-inp")) {
           setPhaseWeightTrigger(ph, (!isNaN(v) && v > 0) ? v : 0);
+          renderEditorCurve();
+          renderEditorRibbon();
+          updateInspectorBar();
+          return;
+        }
+        if (e.target.classList.contains("ed-ptrig-inp")) {
+          setPhasePressureTrigger(ph, (!isNaN(v) && v > 0) ? Math.min(15, v) : 0);
           renderEditorCurve();
           renderEditorRibbon();
           updateInspectorBar();
@@ -7414,6 +7457,12 @@ for (let s = 1; s <= samples; s++) {
         } else if (act === "wtrig-dec") {
           const curW = getPhaseWeightTrigger(ph);
           setPhaseWeightTrigger(ph, Math.max(0, Math.round((curW - 1.0) * 2) / 2));
+        } else if (act === "ptrig-inc") {
+          const curP = getPhasePressureTrigger(ph);
+          setPhasePressureTrigger(ph, Math.min(15, Math.round((curP + 0.5) * 2) / 2));
+        } else if (act === "ptrig-dec") {
+          const curP = getPhasePressureTrigger(ph);
+          setPhasePressureTrigger(ph, Math.max(0, Math.round((curP - 0.5) * 2) / 2));
         }
 
         updateEditorCardValues(idx);
