@@ -6264,7 +6264,7 @@ for (let s = 1; s <= steps; s++) {
       let maxPsm = ph.maxPsmPct !== undefined ? Number(ph.maxPsmPct) : 100;
       let logic = (ph.transition && ph.transition.logic) ? ph.transition.logic : "OR";
       let triggers = (ph.transition && Array.isArray(ph.transition.triggers)) ? ph.transition.triggers : [];
-      return {
+      const out = {
         name: ph.name || `Phase ${idx+1}`,
         mode: mode,
         startVal: isNaN(startVal) ? 9.0 : startVal,
@@ -6278,6 +6278,13 @@ for (let s = 1; s <= steps; s++) {
           triggers: triggers
         }
       };
+      // The per-phase limits are part of the profile. They used to be dropped here, so a profile
+      // loaded from the controller showed an empty Flow limit and the next save wrote 0 over it.
+      const flowLimit = Number(ph.flowLimit);
+      if (flowLimit > 0) out.flowLimit = flowLimit;
+      const pressureLimit = Number(ph.pressureLimit);
+      if (pressureLimit > 0) out.pressureLimit = pressureLimit;
+      return out;
     });
 
     if (phases.length === 0) {
