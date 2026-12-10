@@ -75,6 +75,10 @@ public:
 
     // ---- introspection -----------------------------------------------------------------------
     float lastOutput() const { return _u; }
+    // Gains in use: the explicit config values, or the pump preset's when those are 0.
+    float kp() const { return _kp; }
+    float ki() const { return _ki; }
+    float kd() const { return _kd; }
     float integralTerm() const { return _kiTerm; }
     float proportionalTerm() const { return _kpTerm; }
     float derivativeTerm() const { return _kdTerm; }

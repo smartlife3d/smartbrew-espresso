@@ -468,13 +468,13 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     // ---- config -------------------------------------------------------------------------------
     http->on("/api/v1/config", HTTP_GET, [](AsyncWebServerRequest* r) {
         SystemConfig& c = g_config.cfg();
-        char b[1600];
+        char b[1900];
         snprintf(b, sizeof(b),
             "{\"pump\":\"%s\",\"pumpModel\":%d,\"sensor_mpa\":\"%s\",\"mains_mode\":%d,"
             "\"mains_hz\":%u,\"force_ads\":%d,"
             "\"sensorZeroMv\":%.2f,\"sensorFsMv\":%.2f,\"emaAlpha\":%.3f,"
             "\"maxSafetyPressureBar\":%.2f,\"minSensorMv\":%.2f,"
-            "\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f,\"loopHz\":%.1f,\"headspaceBar\":%.1f,"
+            "\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f,\"kpActive\":%.3f,\"kiActive\":%.3f,\"kdActive\":%.3f,\"loopHz\":%.1f,\"headspaceBar\":%.1f,"
             "\"buttonPulseMs\":%u,\"buttonAckTimeoutMs\":%u,\"buttonMinRetriggerMs\":%u,"
             "\"scaleLagSec\":%.2f,\"scaleMac\":\"%s\",\"scaleLockoutSec\":%d,"
             "\"preInfusionProtectSec\":%d,\"otaGitHubUrl\":\"%s\",\"mcuHostname\":\"%s\",\"verboseLogging\":%d,"
@@ -487,7 +487,7 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
             (unsigned)g_psm.mainsHz(), c.useAds1115,
             c.sensorZeroMv, c.sensorFsMv, c.emaAlpha,
             c.maxSafetyPressureBar, c.minSensorMv,
-            c.kp, c.ki, c.kd, 1.0f / c.loopDt, c.headspaceAntiWindupBar * 0.1f,
+            c.kp, c.ki, c.kd, g_pid.kp(), g_pid.ki(), g_pid.kd(), 1.0f / c.loopDt, c.headspaceAntiWindupBar * 0.1f,
             c.buttonPulseMs, c.buttonAckTimeoutMs, c.buttonMinRetriggerMs,
             c.scaleLagSec, c.scaleMac, c.scaleLockoutSec,
             c.preInfusionProtectSec, c.otaGitHubUrl,

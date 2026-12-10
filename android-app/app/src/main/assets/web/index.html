@@ -2827,7 +2827,7 @@ button:disabled,
           <div class="setting-group">
             <span class="setting-group-title">Closed-Loop PID Tuning</span>
             <div class="setting-row">
-              <span class="setting-label">Proportional Gain (Kp)</span>
+              <span class="setting-label">Proportional Gain (Kp)<span class="setting-hint">Leave the three gains empty to use the pump preset</span></span>
               <input type="number" id="inKp" class="num-input" step="0.5" min="0" max="50">
             </div>
             <div class="setting-row">
@@ -8649,9 +8649,15 @@ for (let s = 1; s <= samples; s++) {
         if ($("inSafety")) $("inSafety").value = c.maxSafetyPressureBar || 12.5;
         if ($("inEma")) $("inEma").value = c.emaAlpha || 0.2;
         if ($("inHs")) $("inHs").value = c.headspaceBar || 1.2;
-        if ($("inKp")) $("inKp").value = c.kp || 10.0;
-        if ($("inKi")) $("inKi").value = c.ki || 2.0;
-        if ($("inKd")) $("inKd").value = c.kd || 1.0;
+        // A gain of 0 means "use the pump preset". Show that as an empty field with the preset
+        // value as the placeholder, so saving other settings does not turn the preset into
+        // explicit gains.
+        [["inKp", c.kp, c.kpActive], ["inKi", c.ki, c.kiActive], ["inKd", c.kd, c.kdActive]].forEach(([id, v, active]) => {
+          const el = $(id);
+          if (!el) return;
+          el.value = v > 0 ? v : "";
+          el.placeholder = active > 0 ? `preset ${Number(active).toFixed(1)}` : "preset";
+        });
         if ($("inBtn")) $("inBtn").value = c.buttonPulseMs || 150;
         if ($("inLag")) $("inLag").value = c.scaleLagSec !== undefined ? c.scaleLagSec : 0.6;
         if ($("inLagLearn")) $("inLagLearn").value = (c.scaleLagAutoLearn === undefined || c.scaleLagAutoLearn) ? "1" : "0";
@@ -8756,9 +8762,9 @@ for (let s = 1; s <= samples; s++) {
         maxSafetyPressureBar: parseFloat($("inSafety").value),
         emaAlpha: parseFloat($("inEma").value),
         headspaceBar: parseFloat($("inHs").value),
-        kp: parseFloat($("inKp").value),
-        ki: parseFloat($("inKi").value),
-        kd: parseFloat($("inKd").value),
+        kp: parseFloat($("inKp").value) || 0,   // empty = 0 = the pump preset's gain
+        ki: parseFloat($("inKi").value) || 0,
+        kd: parseFloat($("inKd").value) || 0,
         buttonPulseMs: parseInt($("inBtn").value),
         scaleLagSec: parseFloat($("inLag").value),
         scaleLagAutoLearn: parseInt($("inLagLearn").value) ? 1 : 0,
