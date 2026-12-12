@@ -54,7 +54,27 @@ struct Trigger {
     float       value = 0.0f;
     bool        armed = true;    // false at phase entry for falling-edge triggers until signal > value
     bool        fired = false;   // latched once the armed trigger condition is met
+    float       holdStartSec = -1.0f;   // pressure_ge: phase time the pressure entered the hold band, -1 = not in it
 };
+// ------------------------------------------------------------------------------------------------
+// pressure_ge hold rule
+//
+// The pressure transducer sits at the pump outlet, so pump strokes into a stiff line can push the
+// reading to the threshold for a moment and let it fall straight back (seen: pressure humping to
+// 3.0 bar for about half a second and then falling to 0.2 bar, which ended a 12 s pre-infusion after
+// 3.6 s). A pressure_ge trigger therefore fires only when the pressure has stayed within kBandBar
+// of the threshold for kHoldSec and is at or above it now. The band tolerates the +/-0.2 bar the
+// loop wiggles by when it holds a target equal to the threshold (the pre-infusion holds 3 bar and
+// ends on 3 bar).
+// `holdStartSec` is per trigger and is reset to -1 when the phase begins.
+// ------------------------------------------------------------------------------------------------
+inline bool pressureGeHeld(float pressure, float value, float elapsedSec, float& holdStartSec) {
+    constexpr float kBandBar = 0.3f;
+    constexpr float kHoldSec = 0.5f;
+    if (pressure < value - kBandBar) { holdStartSec = -1.0f; return false; }
+    if (holdStartSec < 0.0f) holdStartSec = elapsedSec;
+    return pressure >= value && (elapsedSec - holdStartSec) >= kHoldSec;
+}
 
 struct Transition {
     float          durationSec = 5.0f;

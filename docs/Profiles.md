@@ -120,7 +120,7 @@ The designer preview draws `instant` at `endVal` for the whole phase. For a flat
 
 | Type | Fires when |
 |---|---|
-| `pressure_ge` | pressure ≥ value (bar) |
+| `pressure_ge` | pressure ≥ value (bar), held: it must stay within 0.3 bar of the value for 0.5 s and be at or above it at that moment, so a short pressure hump cannot end a phase |
 | `pressure_le` | pressure ≤ value (bar) |
 | `weight_ge` | scale weight ≥ value (g) |
 | `weight_le` | scale weight ≤ value (g) |
@@ -167,7 +167,7 @@ the log line names the trigger, its measured value and the threshold.
 
 | id | Name | Yield | Max time | Phases |
 |---|---|---|---|---|
-| `classic_9bar` | Classic 9-Bar | 36 g | 45 s | Pre-Infusion 3 bar, 4 s or `pressure_ge 3.0` → Ramp 3→9 bar `ease_in_out` 3 s → Peak Extraction 9 bar 20 s or `weight_ge 30` → Gentle Decline 9→6 bar `ease_out` 10 s or `weight_ge 36` |
+| `classic_9bar` | Classic 9-Bar | 36 g | 45 s | Pre-Infusion 3 bar, flow limit 3.5 ml/s, 12 s or `pressure_ge 3.0` → Ramp 3→9 bar `ease_in_out` 3 s → Peak Extraction 9 bar 20 s or `weight_ge 30` → Gentle Decline 9→6 bar `ease_out` 10 s or `weight_ge 36` |
 | `turbo_shot` | Turbo Shot | 42 g | 25 s | Fast Ramp 2→6 bar `linear` 2.5 s → 6-Bar Flat 6 bar `constant` 18 s or `weight_ge 42` |
 | `blooming_allonge` | Blooming Espresso (Light Roast) | 40 g | 55 s | Fast Fill 3 bar, 5 s or `pressure_ge 2.5` OR `weight_ge 1.5` → Zero-Power Bloom `power` 0 %, 12 s → Ramp to Peak 2→8.5 bar `ease_in_out` 4 s → Declining Extraction 8.5→5.5 bar `ease_out` 30 s or `weight_ge 40` |
 | `gentle_lever` | Gentle Lever Profile | 36 g | 45 s | Low Soak 1.5 bar, 8 s or `weight_ge 1.0` → Spring Ramp 2→8.5 bar `ease_in_out` 3 s → Spring Decay 8.5→5 bar `ease_out` 25 s or `weight_ge 36` |

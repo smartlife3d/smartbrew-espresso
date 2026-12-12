@@ -138,7 +138,9 @@ bool evaluateTransition(const Transition& tr, float pressure, float weight,
         const Trigger& t = tr.triggers[i];
         bool rawHit = false;
         switch (t.type) {
-            case TriggerType::PRESSURE_GE: rawHit = pressure >= t.value; break;
+            // pressure_ge is decided by pressureGeHeld() in ProfileEngine::transitionSatisfied()
+            // and latched in t.fired, so one noisy sample cannot end a phase.
+            case TriggerType::PRESSURE_GE: rawHit = false; break;
             // C-08: Require a 0.25 s phase entry grace window before <= triggers can fire so a phase
             // does not skip at t=0.00 s while pressure/flow is still ramping or settling.
             case TriggerType::PRESSURE_LE: rawHit = (elapsedSec >= 0.25f) && (pressure <= t.value); break;
@@ -228,6 +230,7 @@ void ProfileEngine::enterPhase(uint8_t idx, uint32_t nowMs) {
     for (uint8_t i = 0; i < _p.phases[idx].transition.triggerCount; ++i) {
         Trigger& t = _p.phases[idx].transition.triggers[i];
         t.fired = false;
+        t.holdStartSec = -1.0f;
         t.armed = (t.type != TriggerType::PRESSURE_LE &&
                    t.type != TriggerType::WEIGHT_LE &&
                    t.type != TriggerType::FLOW_LE);
@@ -347,7 +350,7 @@ bool ProfileEngine::transitionSatisfied(const Transition& tr, float pressure, fl
             }
             if (t.armed && !t.fired) {
                 switch (t.type) {
-                    case TriggerType::PRESSURE_GE: t.fired = (pressure >= t.value); break;
+                    case TriggerType::PRESSURE_GE: t.fired = pressureGeHeld(pressure, t.value, elapsedSec, t.holdStartSec); break;
                     case TriggerType::PRESSURE_LE: t.fired = (elapsedSec >= 0.25f) && (pressure <= t.value); break;
                     case TriggerType::WEIGHT_GE:   t.fired = (weight   >= t.value); break;
                     case TriggerType::WEIGHT_LE:   t.fired = (elapsedSec >= 0.25f) && (weight   <= t.value); break;
@@ -737,8 +740,8 @@ const char* ProfileEngine::getPresetJson(const char* id) {
   "maxTotalTimeSec": 45.0,
   "phases": [
     { "name": "Pre-Infusion", "mode": "pressure", "startVal": 3.0, "endVal": 3.0,
-      "curve": "linear", "maxPsmPct": 100,
-      "transition": { "durationSec": 4.0, "logic": "OR", "triggers": [ { "type": "pressure_ge", "value": 3.0 } ] } },
+      "curve": "linear", "maxPsmPct": 100, "flowLimit": 3.5,
+      "transition": { "durationSec": 12.0, "logic": "OR", "triggers": [ { "type": "pressure_ge", "value": 3.0 } ] } },
     { "name": "Ramp to 9 Bar", "mode": "pressure", "startVal": 3.0, "endVal": 9.0,
       "curve": "ease_in_out", "maxPsmPct": 100,
       "transition": { "durationSec": 3.0, "logic": "OR", "triggers": [] } },

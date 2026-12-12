@@ -3050,7 +3050,7 @@ button:disabled,
       targetWeightG: 36.0,
       maxTotalTimeSec: 45.0,
       phases: [
-        { name: "Pre-Infuse", mode: "pressure", startVal: 3.0, endVal: 3.0, curve: "linear", maxPsmPct: 100, transition: { durationSec: 4.0, logic: "OR", triggers: [{type:"pressure_ge", value:3.0}] } },
+        { name: "Pre-Infuse", mode: "pressure", startVal: 3.0, endVal: 3.0, curve: "linear", maxPsmPct: 100, flowLimit: 3.5, transition: { durationSec: 12.0, logic: "OR", triggers: [{type:"pressure_ge", value:3.0}] } },
         { name: "Ramp", mode: "pressure", startVal: 3.0, endVal: 9.0, curve: "ease_in_out", maxPsmPct: 100, transition: { durationSec: 3.0, logic: "OR", triggers: [] } },
         { name: "Peak 9-Bar", mode: "pressure", startVal: 9.0, endVal: 9.0, curve: "linear", maxPsmPct: 100, transition: { durationSec: 20.0, logic: "OR", triggers: [{type:"weight_ge", value:30.0}] } },
         { name: "Decline", mode: "pressure", startVal: 9.0, endVal: 6.0, curve: "ease_out", maxPsmPct: 100, transition: { durationSec: 10.0, logic: "OR", triggers: [{type:"weight_ge", value:36.0}] } }

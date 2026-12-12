@@ -175,6 +175,66 @@ int main() {
         check(r == "phase time 5.2 s >= 5.0 s", "time reason names both numbers", r);
     }
 
+    printf("\nTest 10: a pressure_ge trigger ignores a short pressure hump\n");
+    {
+        // Recorded behaviour (Classic 9-Bar, 12 Dec, 10 Hz history): 1.3 bar at 3.56 s, the pressure
+        // humps to 2.7-2.9 bar for about 0.4 s and falls to 0.2 bar by 4.76 s. That must not end the
+        // pre-infusion. A single reading at the threshold must not either.
+        float hold = -1.0f;
+        bool fired = false;
+        const float t[] = {3.56f, 3.66f, 3.76f, 3.86f, 3.96f, 4.06f, 4.16f, 4.26f, 4.36f, 4.46f, 4.56f, 4.66f, 4.76f};
+        const float p[] = {1.32f, 1.54f, 1.82f, 2.72f, 2.64f, 2.87f, 2.94f, 2.55f, 1.99f, 1.49f, 0.80f, 0.34f, 0.24f};
+        for (int i = 0; i < 13; ++i) fired = fired || pressureGeHeld(p[i], 3.0f, t[i], hold);
+        check(!fired, "a half-second hump to 2.9 bar does not fire");
+        check(hold < 0.0f, "falling out of the band resets the hold");
+        float h2 = -1.0f;
+        bool spike = pressureGeHeld(1.3f, 3.0f, 3.5f, h2);
+        spike = spike || pressureGeHeld(3.0f, 3.0f, 3.6f, h2);
+        spike = spike || pressureGeHeld(0.8f, 3.0f, 3.7f, h2);
+        check(!spike, "a single 3.00 bar reading does not fire");
+    }
+    printf("\nTest 11: a pressure that really arrives and stays fires after 0.5 s\n");
+    {
+        float hold = -1.0f;
+        float firedAt = -1.0f;
+        // The pressure climbs through the band and stays above 3 bar.
+        for (int i = 0; i <= 20; ++i) {
+            const float tt = 9.0f + 0.1f * (float)i;
+            const float pp = 1.9f + 0.25f * (float)i;
+            if (firedAt < 0.0f && pressureGeHeld(pp, 3.0f, tt, hold)) firedAt = tt;
+        }
+        check(firedAt > 0.0f, "a sustained pressure fires");
+        // It enters the band (>= 2.7 bar) at 9.0 + 0.1 * 4 = 9.4 s; 0.5 s later is the first firing.
+        check(firedAt > 9.85f && firedAt < 10.1f, "it fires about 0.5 s after entering the band",
+              std::to_string(firedAt));
+    }
+    printf("\nTest 12: holding the target wiggles inside the band and still fires\n");
+    {
+        // The loop holds 3 bar and the reading wanders 2.85 - 3.1 bar: never below the band, so the
+        // hold keeps counting and the trigger fires the first time the reading is at or above 3.0
+        // after 0.5 s.
+        float hold = -1.0f;
+        float firedAt = -1.0f;
+        const float p[] = {2.9f, 3.05f, 2.85f, 2.95f, 3.1f, 2.9f, 3.0f, 2.95f};
+        for (int i = 0; i < 8; ++i) {
+            const float tt = 5.0f + 0.1f * (float)i;
+            if (firedAt < 0.0f && pressureGeHeld(p[i], 3.0f, tt, hold)) firedAt = tt;
+        }
+        check(firedAt > 5.45f && firedAt < 5.75f, "fires at the first reading >= 3.0 bar after 0.5 s",
+              std::to_string(firedAt));
+    }
+    printf("\nTest 13: dropping out of the band restarts the 0.5 s\n");
+    {
+        float hold = -1.0f;
+        bool fired = false;
+        pressureGeHeld(3.1f, 3.0f, 1.0f, hold);          // enters the band
+        pressureGeHeld(2.0f, 3.0f, 1.2f, hold);          // falls out (below 2.7 bar)
+        check(hold < 0.0f, "the hold timer was reset");
+        fired = pressureGeHeld(3.2f, 3.0f, 1.4f, hold);  // back above, only just re-entered
+        check(!fired, "a pressure that just came back does not fire at once");
+        fired = pressureGeHeld(3.2f, 3.0f, 2.0f, hold);  // 0.6 s later
+        check(fired, "it fires once it has stayed for 0.5 s");
+    }
     printf("\nALL TESTS %s (%d failure(s), %d check(s))\n",
            g_failures == 0 ? "PASSED" : "FAILED", g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

@@ -62,7 +62,7 @@ public:
     // saved never does (the save endpoint strips it), so the seeding at boot can tell the two apart:
     // it refreshes an outdated seed and never touches a profile somebody edited.
     // Bump SB_SEED_PROFILE_VERSION whenever a built-in preset changes.
-    static constexpr int SB_SEED_PROFILE_VERSION = 2;   // v2: power caps 100 %
+    static constexpr int SB_SEED_PROFILE_VERSION = 3;   // v2: power caps 100 %; v3: Classic 9-Bar gentle pre-infusion (3.5 ml/s, 12 s)
     static String seedJson(const char* id);                // the preset with its seed_version, "" if none
     static int    seedVersionOf(const String& fileJson);   // -1 = no seed_version (operator-owned)
 
