@@ -5477,8 +5477,12 @@ for (let s = 1; s <= steps; s++) {
 
     // 2. Detect end of brew: hold final weight and time so lifting cup or IDLE doesn't zero display (Issues 1 & 2)
     if (!isNowBrewing && wasBrewing) {
-      if (currentWeight > 0.1) {
-        heldShotWeight = currentWeight;
+      // The yield is the HIGHEST weight of the shot. Taking the latest reading alone let a dip of a
+      // few tenths of a gram at the stop pull the shown number backwards, because the live readout
+      // is held at the shot's highest weight while it brews.
+      const stopWeight = Math.max(currentWeight, maxBrewWeight, smoothWeight);
+      if (stopWeight > 0.1) {
+        heldShotWeight = stopWeight;
       }
       const finalShotSec = Math.max(shotTimeSeconds, (m.t_ms || 0) / 1000.0);
       if (finalShotSec > 0.1) {

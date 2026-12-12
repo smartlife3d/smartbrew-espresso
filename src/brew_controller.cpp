@@ -735,6 +735,9 @@ void BrewController::beginShotRun(uint32_t now, bool simulated) {
     if (!_passthroughHold) _faults = FAULT_NONE;
     _peakBar = 0.0f;
     _peakLogged = false;
+    _wMaxSeen = 0.0f;
+    _wDropLogMs = 0;
+    _wDropLogs = 0;
     _stopPulseRetried = false;
     _flushingSession = false;
     _historyDecimate = 0;
@@ -1261,6 +1264,21 @@ void BrewController::tick(uint32_t nowMs) {
     const bool  lockout = (now - _shotStartMs) < ((uint32_t)g_config.cfg().scaleLockoutSec * 1000UL) ||
                           (now - _shotStartMs) < ((uint32_t)g_config.cfg().preInfusionProtectSec * 1000UL);
 
+    // A scale reading that falls back during a shot or its tail is logged (at most 5 per shot, one
+    // per second), so a weight that "went backwards" on a screen can be traced to the scale or to
+    // the display.
+    if (!_flushingSession && !_simMode &&
+        (_state == BrewState::BREWING || _state == BrewState::STOPPING || _settle.active())) {
+        if (weightG > _wMaxSeen) {
+            _wMaxSeen = weightG;
+        } else if (weightG < _wMaxSeen - 0.3f && _wDropLogs < 5 && (now - _wDropLogMs) >= 1000) {
+            _wDropLogMs = now;
+            ++_wDropLogs;
+            SB_LOGW("[SCALE] weight %.1f g is %.1f g below this shot's highest reading (%.1f g), %.1f s into the shot",
+                    weightG, _wMaxSeen - weightG, _wMaxSeen,
+                    (now >= _shotStartMs) ? (float)(now - _shotStartMs) * 0.001f : 0.0f);
+        }
+    }
     // 3b. Scale link upkeep + predictive-cutoff evaluation (skipped during grouphead flush).
     _stageUs[3] = micros();   // pressure sampled
     if (!_flushingSession) {

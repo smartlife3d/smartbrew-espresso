@@ -247,6 +247,10 @@ private:
     uint32_t _shotCount   = 0;
     float    _peakBar     = 0.0f;
     bool     _peakLogged  = false;
+    // Highest scale weight of the running shot and its tail, to report a reading that falls back.
+    float    _wMaxSeen    = 0.0f;
+    uint32_t _wDropLogMs  = 0;
+    uint8_t  _wDropLogs   = 0;
     uint32_t _historyDecimate = 0;
 
     // soft-start & stop tracking
