@@ -30,3 +30,10 @@ docs/internal/
 **/.vscode/launch.json
 **/.vscode/ipch
 **/.vscode/settings.json
+
+# Raw unstripped local media & build backup files
+screenshots/
+docs/images/diy circuit board.png
+docs/images/machine-outlook.png
+docs/video/brew-video.mov
+src/idf_component.yml.orig
