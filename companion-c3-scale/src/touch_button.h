@@ -41,6 +41,7 @@ private:
     bool     _level;        // debounced logical level
     bool     _lastRaw;
     bool     _inPress;
+    bool     _holdFired;
     uint32_t _pressStart;
     uint32_t _lastChange;
 };

@@ -1,0 +1,9 @@
+[project]
+name = "waveshare-146-lelit-mount"
+version = "0.1.0"
+description = "Parametric, support-free 3D-printable slim front-edge mount for the Waveshare ESP32-S3-Touch-LCD-1.46 (SKU: 29565) on a Lelit Elizabeth PL92T"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "build123d>=0.10.0",
+    "trimesh>=4.0.0",
+]

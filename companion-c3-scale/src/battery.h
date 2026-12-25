@@ -1,4 +1,4 @@
-// battery.h - CR2032 / CR123A Li-coin state-of-charge estimate.
+// battery.h - 18650 Li-ion state-of-charge estimate.
 
 #pragma once
 
@@ -14,9 +14,10 @@ void     batteryUpdate(void);
 // Forces an immediate ADC read (blocking, ~10 ms).
 uint32_t batteryReadMv(void);
 
-// Piecewise-linear Li-coin discharge curve, clamped to 0..100.
+// Piecewise-linear 18650 Li-ion discharge curve, clamped to 0..100.
 uint8_t  batteryPercentFromMv(uint32_t mv);
 
 // Cached values from the last batteryUpdate().
 uint32_t batteryMv(void);
 uint8_t  batteryPercent(void);
+bool     batteryValid(void);

@@ -56,12 +56,12 @@ Hardware: **ESP32-C3 SuperMini** + **HX711** load-cell module, RATE pin tied to
 | ------------ | ----------------- | ----------- | ----- |
 | GPIO4        | HX711_DOUT        | HX711 pin 11 | Also tied to XDA/XD |
 | GPIO5        | HX711_SCK         | HX711 pin 12 | |
-| GPIO8        | LED               | SuperMini on-board LED | Active high, status indicator |
-| GPIO0        | VBAT_DIV (ADC1_CH0) | Battery divider midpoint | 1 MΩ / 1 MΩ, add 100 nF to GND |
+| GPIO8        | LED               | SuperMini on-board LED | Active low (`LED_ACTIVE_LOW`), status indicator |
+| GPIO0        | VBAT_DIV (ADC1_CH0) | Battery divider midpoint | `220 kΩ / 220 kΩ` from **`电池输出+`** (not `UPS输出+`), add `100 nF` to GND |
 | **GPIO2**    | **OLED SDA**      | 0.91" OLED SDA | 4k7 pull-up to 3V3 |
 | **GPIO3**    | **OLED SCL**      | 0.91" OLED SCL | 4k7 pull-up to 3V3 |
-| **GPIO1**    | **TOUCH OUT**     | TTP223 OUT/SIG | Active high, module internal pull-up |
-| 5V / VIN     | VBAT              | 3.3 V LDO input | **Not** USB 5 V directly — use a regulator |
+| **GPIO1**    | **TOUCH OUT**     | TTP223 OUT/SIG | Active high (RTC GPIO wake from deep sleep) |
+| 5V / VIN     | 5V UPS            | 18650 `UPS输出+` (via power switch) | C3 SuperMini on-board 3.3 V LDO feeds 3V3 peripherals |
 
 ### 0.91" OLED (IIC 12832, SSD1306)
 
@@ -93,23 +93,13 @@ event on the falling edge, so the **same code path** serves toggle and momentary
 | Gesture | Action |
 | ------- | ------ |
 | **Tap** (< 900 ms) | Software tare (same path as the BLE tare command) |
-| **Hold** (≥ 900 ms) | Display power on/off — panel sleeps, radios stay alive |
+| **Hold** (≥ 900 ms) | Enter Deep Sleep immediately (OLED off, HX711 powered down, BLE off); touch `GPIO1` to wake |
 
-One key only, by design: GPIO 10 is the only spare pin on the SuperMini, so a
-second touch pad would crowd the breakout for no useful gain. Full behaviour is
-in §2.8.
+One key only, by design: `GPIO1` is an ESP32-C3 RTC GPIO, so a single tap wakes the scale cleanly from Deep Sleep, and the scale also auto-sleeps after **5 minutes** (`IDLE_SLEEP_TIMEOUT_MS`) with no touch, BLE tare, or weight change `>= 0.5 g`. Full behaviour is in §2.8.
 
-Deep sleep is intentionally not used: a latched TTP223 output cannot reliably
-wake the C3, so "power" means panel off, which is the part that actually draws
-current.
+Power notes: the `AETHER LI-M-1P-D` 18650 UPS board supplies regulated 5 V (`UPS输出+` through the right-side slide switch) to the ESP32-C3 `5V` pin. Note that stock `XFW-HX711` modules often ship with the 0 Ω jumper on `10Hz` — move it to `80Hz` for 80 SPS (though `HX711_READ_TIMEOUT_MS = 150` supports both).
 
-Power notes: a 3.3 V LDO (e.g. ME6211) feeds the ESP32-C3 from the Li-coin. Draw
-≤ 300 mA peak (BLE + Wi-Fi radio active); a CR2032 alone will sag, use an
-**18650 holder** or two CR123A in series for sustained espresso-shot current.
-
-Battery divider: `VBAT --[1MΩ]--+--[1MΩ]-- GND`, tap at the junction into GPIO0.
-Firmware multiplies the ADC reading by 2 and applies a 1.11× ADC trim, then maps
-millivolts onto a CR2032/CR123A discharge curve.
+Battery divider: `电池输出+ --[220 kΩ]--+--[220 kΩ]-- GND`, tap at the junction into `GPIO0`. Firmware multiplies the calibrated ADC reading by 2 (`BATTERY_DIVIDER_TRIM = 1.00`) and maps millivolts onto an **18650 Li-ion** curve (`3.0–4.18 V`), or displays `--` if the divider is not connected.
 
 ---
 
@@ -198,35 +188,30 @@ so a tare can never interleave with a half-finished conversion.
 | ------ | ----- |
 | Input | GPIO0 / ADC1_CH0, 12-bit, `ADC_11db` attenuation |
 | Averaging | 8 reads, 1 ms apart |
-| Reconstruction | `pin_mV × (R_top+R_bot)/R_bot × 1.11` (ADC trim) |
-| Curve | 9-point piecewise-linear CR2032/CR123A: 2700 mV→0 %, 3000→20, 3100→40, 3200→60, 3300→80, 3400→92, 3600→100, linear between, clamped 0–100 |
+| Reconstruction | `pin_mV × (R_top+R_bot)/R_bot × 1.00` (efuse-calibrated ADC) |
+| Curve | 9-point piecewise-linear 18650 Li-ion: 3000 mV→0 %, 3300→5, 3500→15, 3650→30, 3750→50, 3850→65, 3950→80, 4050→90, 4180→100 (clamped 0–100; `< 1000 mV` shows `--` as unwired) |
 | Cadence | every 5 s, driven from the BLE task; the cached percent is shown on the OLED and on the setup portal page. The 20-byte Bookoo frame has no battery field, so it is not carried over BLE. |
 
 ### 2.7 Display (`ssd1306.cpp`, `display_ui.cpp`)
 
 | Feature | Detail |
 | ------- | ------ |
-| Panel | SSD1306 128×32, auto-detected at **0x3C or 0x3D**, 400 kHz, contrast `0xCF` |
+| Panel | SSD1306 128×32, auto-detected at **0x3C or 0x3D**, 400 kHz, contrast `0xCF` (`SSD1306_FLIP_180` flips 180°) |
 | Driver | 512-byte page framebuffer in RAM, own 5×7 ASCII font, drawn at 10 Hz and flushed in 32-byte chunks |
 | Weight | 2× glyphs, right-aligned, 2 decimals, `-` when below tare |
 | Flow | OLS slope over the last 10 samples (1 s), forced to `0.00` below 0.5 g or on a negative slope |
-| Battery | percent text + battery outline with proportional fill bar |
-| Status line | `OFF` · `RANGE` · `HX ERR` · `WAIT HX` · `HOLD` · `TARE`, overridden for 1 s by the last touch action (`TARE`/`ON`/`OFF`) |
-| Power | hold-to-off sends the panel sleep command and stops flushing; radios and HX711 keep running, wake on the next hold |
+| Battery | percent text + battery outline with proportional fill bar (or `--` when divider not wired) |
+| Status line | `BLE` · `READY` · `RANGE` · `HX ERR` · `WAIT HX` · `HOLD` · `SETUP AP` · `OTA MODE`, overridden for 1 s by touch feedback (`TARE` / `SLEEP`) |
+| Sleep | Hold-to-sleep or 5 min idle displays `SLEEP`, powers off the OLED + charge pump, holds HX711 `SCK` high (`< 1 µA`), stops BLE/Wi-Fi, and enters ESP32-C3 deep sleep; touch `GPIO1` wakes |
 
 ### 2.8 Touch — single TTP223 key
 
 | Gesture | Action |
 | ------- | ------ |
 | Tap (< 900 ms) | Software tare, OLED shows `TARE` for 1 s |
-| Hold (≥ 900 ms) | Display power toggle |
+| Hold (≥ 900 ms) | Enter Deep Sleep immediately (touch `GPIO1` to wake) |
 
-40 ms debounce. The module latches by default, so the driver starts the press on
-the **rising** edge and emits the event on the **falling** edge — identical
-behaviour for the factory toggle configuration and for a momentary (bridge-cut)
-module. Only one key is supported by design; GPIO 10 is the single spare pin on
-the SuperMini, so a second key is deliberately left out rather than crowding the
-breakout.
+40 ms debounce. Supports both momentary (`HW-763` default) and latched TTP223 modules. Hold fires as soon as 900 ms elapses, and the sleep routine waits for finger release before arming `GPIO1` deep-sleep wake so waking never double-triggers a tare or the setup portal.
 
 ### 2.9 Transport 1 — BLE (`bookoo_ble.cpp`)
 
@@ -270,9 +255,9 @@ Opt-in SoftAP + one-page web UI — full workflow in §6.
 
 | Aspect | Behaviour |
 | ------ | --------- |
-| Entry | Fresh unit (no stored Wi-Fi), touch key held ≥ 1.2 s at power-on, or `ap` on the console |
+| Entry | Strictly opt-in: touch key held ≥ 1.2 s at cold power-on (not on deep-sleep wake), or `ap` on the console |
 | AP | `espresso-scale-<unit id>`, WPA2 with `SETUP_AP_PASSWORD`, captive portal at `192.168.4.1` |
-| Page | Live weight + battery (1 s poll), Wi-Fi SSID/password form, firmware upload with progress, BLE name form, reboot |
+| Page | Live weight + raw counts + calibration (`Tare`, `Calibrate <g>`, `Reset`), battery, Wi-Fi SSID/password, firmware upload, BLE name, reboot |
 | Upload | multipart streamed to `Update.begin/write/end` — validated into the spare slot, then reboots |
 | Exit | 5 min idle timeout, or `ap exit` |
 | Indication | OLED status line shows `SETUP AP`; `status` prints the AP SSID and client count |
@@ -282,7 +267,10 @@ Opt-in SoftAP + one-page web UI — full workflow in §6.
 | Command | Effect |
 | ------- | ------ |
 | `v` / `version` | firmware version, build date/time, unit id, BLE name |
-| `status` | weight, battery, HX711 state, OTA state, current SSID |
+| `status` | weight, calibration factor, battery, HX711 state, OTA state, current SSID |
+| `tare` | software tare to 0.00 g |
+| `cal` / `cal <g>` / `cal set <f>` / `cal reset` | show, calibrate against known grams (persisted in NVS), set factor directly, or reset to default |
+| `sleep` | enter Deep Sleep immediately (touch `GPIO1` to wake) |
 | `name` | print `name="…" unit=XXXX` |
 | `name <text>` | validate (1–28 printable ASCII, no edge spaces), store in NVS, **takes effect after a reboot** |
 | `name reset` | delete the stored name; compiled default returns |
@@ -309,11 +297,11 @@ weight, raw counts, battery, gate state, HX711 state, BLE state and the unit id.
 | `TOUCH_ACTIVE_HIGH` | `true` | invert for a bridged-low module |
 | `TOUCH_DEBOUNCE_MS` / `TOUCH_HOLD_MS` | 40 / 900 | debounce / tap-vs-hold |
 | `HX711_SPS` / `HX711_CONVERSION_MS` | 80 / 12 | hardware rate (RATE pin on 3V3) |
-| `HX711_READ_TIMEOUT_MS` | 40 | DOUT wait before a miss is declared |
+| `HX711_READ_TIMEOUT_MS` | 150 | DOUT wait before a miss is declared (covers 80 SPS and 10 SPS) |
 | `HX711_PRESENCE_FAIL_COUNT` | 4 | consecutive misses before "missing" |
 | `HX711_OVER_RANGE_COUNTS` | 8 000 000 | ±full-scale threshold |
 | `CAL_REFERENCE_WEIGHT_G` | 100.0 | calibration reference |
-| `SCALE_CAL_COUNTS` | 23500.0 | **raw counts per gram — calibrate this** |
+| `SCALE_CAL_COUNTS` | 2000.0 | **default counts/g for 1 kg load cell (overridable in NVS via `cal <g>`)** |
 | `SCALE_DEFAULT_DISPLAY_G` | 0.0 | weight shown before the first sample |
 | `SCALE_KALMAN_Q` / `_R` / `_SEED_VARIANCE` | 0.02 / 0.15 / 1.0 | filter tuning |
 | `GATE_MEDIAN_WINDOW` / `GATE_OUTLIER_G` / `GATE_MAX_REJECTS` | 5 / 40.0 / 3 | stability gate |
@@ -324,9 +312,10 @@ weight, raw counts, battery, gate state, HX711 state, BLE state and the unit id.
 | `BOOKOO_FRAME_LEN` / `BOOKOO_RATE_HZ` | 20 / 40 | frame size / notify rate |
 | `BOOKOO_SIGN_POS` / `_NEG` | `0x2B` / `0x2D` | sign bytes |
 | `SCALE_WIFI_CHANNEL` | 1 | fallback AP channel for the setup portal and OTA mode |
-| `BATTERY_DIVIDER_TOP_OHMS` / `_BOTTOM_OHMS` / `_TRIM` | 1 M / 1 M / 1.11 | divider + ADC correction |
+| `BATTERY_DIVIDER_TOP_OHMS` / `_BOTTOM_OHMS` / `_TRIM` | 220 k / 220 k / 1.00 | 18650 divider + ADC correction |
+| `IDLE_SLEEP_TIMEOUT_MS` / `IDLE_WEIGHT_ACTIVITY_G` | 300000 / 0.5 | 5-min idle deep sleep threshold |
 | `BATTERY_SAMPLE_INTERVAL_MS` | 5000 | ADC cadence |
-| `LED_FAULT_BLINK_MS` / `LED_WAIT_BLINK_MS` / `LED_SOLID` | 100 / 1000 / true | LED patterns |
+| `LED_FAULT_BLINK_MS` / `LED_WAIT_BLINK_MS` / `LED_SOLID` / `LED_ACTIVE_LOW` | 100 / 1000 / true / true | LED patterns |
 | `SCALE_FW_VERSION` / `SCALE_FW_BUILD` | `1.1.0` / build stamp | reported by `v` and `status` |
 | `OTA_PORT` | 3232 | ArduinoOTA TCP port |
 | `OTA_HOSTNAME_PREFIX` | `espresso-scale-` | hostname is prefix + unit id |
@@ -336,7 +325,7 @@ weight, raw counts, battery, gate state, HX711 state, BLE state and the unit id.
 | `SETUP_AP_PASSWORD` | `password` | **change before selling** — WPA2 key of the setup portal |
 | `SETUP_AP_CHANNEL` / `SETUP_AP_MAX_CONNECTIONS` | 1 / 4 | portal AP radio settings |
 | `SETUP_WEB_PORT` / `SETUP_WEB_TASK_STACK` | 80 / 12288 | HTTP port / portal task stack |
-| `SETUP_AUTO_WHEN_UNCONFIGURED` | 1 | fresh unit starts the portal |
+| `SETUP_AUTO_WHEN_UNCONFIGURED` | 0 | strictly opt-in (Wi-Fi off in normal use) |
 | `SETUP_HOLD_BOOT_TO_ENTER` / `SETUP_BOOT_HOLD_MIN_MS` | 1 / 1200 | hold the touch key at power-on to re-enter |
 | `SETUP_IDLE_TIMEOUT_MS` | 300000 | auto-exit the portal (battery) |
 | `TASK_*_PRIO` / `TASK_*_STACK` | see header | FreeRTOS tuning |
@@ -487,19 +476,17 @@ Wi-Fi hotspot and serves one web page for setup and firmware updates.
 
 | Trigger | Behaviour |
 | ------- | --------- |
-| **No Wi-Fi stored** (fresh unit) | Enters setup mode automatically after boot — this is the normal customer path |
-| **Touch key held during power-on** (≥ 1.2 s) | Enters setup mode; use this later to reconfigure or update a unit that already has Wi-Fi |
+| **Touch key held during cold power-on** (≥ 1.2 s) | Enters setup mode (skipped on deep-sleep wake) |
 | `ap` on the serial console | Enters setup mode |
 
-It leaves by itself after `SETUP_IDLE_TIMEOUT_MS` (5 min) with no client attached,
-and `ap exit` returns it to normal operation.
+Wi-Fi stays **off** in normal operation (`SETUP_AUTO_WHEN_UNCONFIGURED = 0`). When entered, the portal leaves by itself after `SETUP_IDLE_TIMEOUT_MS` (5 min) with no client attached, or via `ap exit`.
 
 ### 6.2 Using it
 
 ```
 1. Join the Wi-Fi network:  espresso-scale-XXXX     password: password
 2. Open http://192.168.4.1/    (phones may show a "sign in to network" popup first)
-3. Live card: current weight and battery, refreshed every second
+3. Live & Calibration card: weight, raw counts, battery, Tare (Zero), Calibrate <g>, Reset Default
 4. "Home Wi-Fi": enter SSID + password, tap Save Wi-Fi  -> stored in NVS
 5. "Firmware": choose firmware.bin, tap Upload & install -> streamed to the spare
    app slot, progress bar, then an automatic reboot into the new image
@@ -536,18 +523,16 @@ inline — the portal needs no internet connection at all.
 
 ## 7. Calibration
 
-`include/scale_config.h`:
+You can calibrate directly without recompiling in two ways (persisted in NVS namespace `scalecal`):
+
+1. **Opt-in Wi-Fi Portal (§6):** Hold touch while powering on (or type `ap`), open `http://192.168.4.1/`, tap **Tare (Zero)** on an empty pan, place a known weight (e.g. `100` g), enter `100`, and tap **Calibrate**.
+2. **USB Serial Console (115200 baud):** Type `tare` on an empty pan, place a known weight, then run `cal 100` (or `cal set <counts_per_g>` / `cal reset`).
+
+Compile-time default in `include/scale_config.h`:
 
 ```c
 #define CAL_REFERENCE_WEIGHT_G   100.0f
-#define SCALE_CAL_COUNTS         23500.0f   // raw counts per gram
-```
-
-Place `CAL_REFERENCE_WEIGHT_G` on the pan, read `raw=` from the serial log after
-taring, then:
-
-```
-SCALE_CAL_COUNTS = raw_with_weight * CAL_REFERENCE_WEIGHT_G / measured_weight_grams
+#define SCALE_CAL_COUNTS         2000.0f    // raw counts per gram (1 kg YZC-131 default)
 ```
 
 ---

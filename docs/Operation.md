@@ -86,6 +86,7 @@ pump with the pressure loop bypassed.
 | Program | Build | Flash |
 |---|---|---|
 | Waveshare 3.5" display | `pio run -d display-waveshare-3.5` | `./display-waveshare-3.5/flash.sh` (asks for the port; `--list`, `-p <port\|n>`, `--no-monitor`) |
+| Waveshare 1.46" round display | `pio run -d display-waveshare-1.46` | `./display-waveshare-1.46/flash.sh` (asks for the port; `--list`, `-p <port\|n>`, `--no-monitor`) |
 | HIL simulator | `cd simulator-esp32s3 && pio run` | `cd simulator-esp32s3 && ./flash.sh` (always asks for the port; `-p`, `--build-only`, `--no-monitor`) |
 | Companion scale (ESP32-C3) | `pio run -d companion-c3-scale` | `pio run -d companion-c3-scale -t upload --upload-port <port>` |
 | Android app | `cd android-app && ./gradlew assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk` | `./upload_echo5.sh` |
@@ -95,6 +96,7 @@ identical to the computer. `./upload_echo5.sh` (also `android-app/upload.sh`) co
 `data/index.html` into the app, builds the debug APK, installs it over ADB and starts it; options
 `-s <serial|ip:port>`, `-c` (clean), `--no-sync`, `--no-launch`, `-l` (follow logcat). Details:
 [`../android-app/README.md`](../android-app/README.md), [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md),
+[`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md),
 [`../simulator-esp32s3/README.md`](../simulator-esp32s3/README.md), [`../companion-c3-scale/README.md`](../companion-c3-scale/README.md).
 
 ## What a flash erases

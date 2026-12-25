@@ -1,0 +1,9 @@
+[project]
+name = "companion-c3-scale-enclosure"
+version = "0.1.0"
+description = "Parametric, support-free 3D-printable enclosure for the Companion ESP32-C3 Espresso Scale"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "build123d>=0.10.0",
+    "trimesh>=4.0.0",
+]

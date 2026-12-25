@@ -20,8 +20,11 @@ bool displayUiInit(void);
 // True when the OLED answered on the I2C bus.
 bool displayPresent(void);
 
-// True when the panel is switched off by a long press.
+// True when the panel is switched off by a long press / sleep.
 bool displayPowered(void);
+
+// Displays "SLEEP" briefly and powers off the OLED (called before deep sleep).
+void displayShowSleepingAndOff(uint32_t showMs);
 
 // FreeRTOS task entry (10 Hz render loop).
 void displayTask(void* arg);

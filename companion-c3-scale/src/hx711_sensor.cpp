@@ -1,5 +1,10 @@
 #include "hx711_sensor.h"
 
+#include <driver/gpio.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <math.h>
+
 #include "scale_config.h"
 
 // ---------------------------------------------------------------------------
@@ -20,12 +25,13 @@ void Kalman1D::seed(float value) {
     _primed = true;
 }
 
-float Kalman1D::update(float z) {
+float Kalman1D::update(float z, float qOverride) {
     if (!_primed) {
         seed(z);
         return _x;
     }
-    const float pPred = _p + _q;
+    const float q     = (qOverride > 0.0f) ? qOverride : _q;
+    const float pPred = _p + q;
     const float k     = pPred / (pPred + _r);
     _x += k * (z - _x);
     _p  = (1.0f - k) * pPred;
@@ -37,12 +43,13 @@ float Kalman1D::update(float z) {
 // ---------------------------------------------------------------------------
 Hx711Sensor::Hx711Sensor()
     : _dout(PIN_HX711_DOUT), _sck(PIN_HX711_SCK), _lastRaw(0),
-      _filtered(0.0f), _timeouts(0), _consecTimeouts(0),
+      _filtered(0.0f), _calCounts(SCALE_CAL_COUNTS), _timeouts(0), _consecTimeouts(0),
       _kalman(SCALE_KALMAN_Q, SCALE_KALMAN_R, SCALE_KALMAN_SEED_VARIANCE) {}
 
 bool Hx711Sensor::begin(uint8_t doutPin, uint8_t sckPin, float q, float r) {
     _dout = doutPin;
     _sck  = sckPin;
+    gpio_hold_dis((gpio_num_t)_sck);
     pinMode(_dout, INPUT);      // external pull-up on the module
     pinMode(_sck, OUTPUT);
     digitalWrite(_sck, LOW);
@@ -68,13 +75,15 @@ bool Hx711Sensor::begin(uint8_t doutPin, uint8_t sckPin, float q, float r) {
 }
 
 void Hx711Sensor::powerUp() {
+    gpio_hold_dis((gpio_num_t)_sck);
     digitalWrite(_sck, LOW);
     delay(1);
 }
 
 void Hx711Sensor::powerDown() {
-    digitalWrite(_sck, LOW);
-    delay(1);
+    // Holding PD_SCK HIGH > 60 us puts the HX711 into < 1 uA power-down mode.
+    digitalWrite(_sck, HIGH);
+    delayMicroseconds(100);
 }
 
 void Hx711Sensor::reset() {
@@ -105,7 +114,7 @@ bool Hx711Sensor::readRaw(int32_t& raw, uint32_t timeoutMs) {
             _consecTimeouts++;
             return false;
         }
-        delayMicroseconds(150);
+        vTaskDelay(1);
     }
 
     // MSB first, 24 bits, three bytes.
@@ -116,15 +125,17 @@ bool Hx711Sensor::readRaw(int32_t& raw, uint32_t timeoutMs) {
     portENTER_CRITICAL(&s_hxMux);
     for (uint8_t i = 0; i < 3; i++) {
         for (uint8_t b = 0; b < 8; b++) {
-            digitalWrite(_sck, LOW);
+            digitalWrite(_sck, HIGH);
             delayMicroseconds(1);
             const bool bit = digitalRead(_dout) != LOW;
-            digitalWrite(_sck, HIGH);
+            digitalWrite(_sck, LOW);
             delayMicroseconds(1);
             data[i] = (uint8_t)((data[i] << 1) | (bit ? 1 : 0));
         }
     }
-    // 25th pulse: starts the next conversion in 80 SPS mode.
+    // 25th pulse (Channel A, Gain 128) latches DOUT high until the next conversion.
+    digitalWrite(_sck, HIGH);
+    delayMicroseconds(1);
     digitalWrite(_sck, LOW);
     delayMicroseconds(1);
     portEXIT_CRITICAL(&s_hxMux);
@@ -142,7 +153,19 @@ bool Hx711Sensor::readRaw(int32_t& raw, uint32_t timeoutMs) {
 }
 
 float Hx711Sensor::filter(int32_t raw) {
-    _filtered = _kalman.update((float)raw);
+    const float calMag     = fabsf(_calCounts);
+    const float diffCounts = fabsf((float)raw - _filtered);
+    const float loCounts   = SCALE_KALMAN_ADAPT_LO_G * calMag;
+    const float hiCounts   = SCALE_KALMAN_ADAPT_HI_G * calMag;
+
+    float q = SCALE_KALMAN_Q;
+    if (hiCounts > loCounts && diffCounts > loCounts) {
+        float t = (diffCounts - loCounts) / (hiCounts - loCounts);
+        if (t > 1.0f) t = 1.0f;
+        q = SCALE_KALMAN_Q + t * (SCALE_KALMAN_Q_FAST - SCALE_KALMAN_Q);
+    }
+
+    _filtered = _kalman.update((float)raw, q);
     return _filtered;
 }
 

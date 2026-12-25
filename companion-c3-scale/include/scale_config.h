@@ -22,14 +22,16 @@
 // pin 8 (IN-A+) -> cell+, pin 9 (IN-B-) -> GND, pin 10 (IN-B+) -> cell-.
 // XDA(6)/XD(7) are the dummy I2C pins of the load-cell module and are tied
 // together with DOUT - this firmware never drives an I2C bus.
-#define PIN_LED               8   // SuperMini on-board LED (active high)
-#define PIN_BATTERY_ADC       0   // ADC1_CH0, divider from the Li-coin supply
+#define PIN_LED               8   // SuperMini on-board LED (active low on most boards)
+#define LED_ACTIVE_LOW        true
+#define PIN_BATTERY_ADC       0   // ADC1_CH0, divider from 18650 cell (电池输出+)
 
 // 0.91" SSD1306 OLED (GND / VCC / SCL / SDA). GPIO2 is a C3 strapping pin, but
 // the 4k7 pull-ups to 3V3 hold it high at boot, which is the safe state.
 #define PIN_I2C_SDA           2
 #define PIN_I2C_SCL           3
 #define SSD1306_CONTRAST      0xCF
+#define SSD1306_FLIP_180      0
 #define DISPLAY_RATE_HZ       10
 
 // TTP223 capacitive touch key (HW-763): pads VCC / GND / OUT (and SIG).
@@ -45,28 +47,36 @@
 // i.e. a fresh 24-bit result every 12.5 ms.
 #define HX711_SPS                 80
 #define HX711_CONVERSION_MS       (1000 / HX711_SPS)   // 12 ms
-#define HX711_READ_TIMEOUT_MS     40   // ~3 conversions before "missing"
+#define HX711_READ_TIMEOUT_MS     150  // handles both 80 SPS and stock 10 SPS (100 ms) modules
 #define HX711_PRESENCE_FAIL_COUNT 4   // consecutive timeouts => sensor fault
 #define HX711_OVER_RANGE_COUNTS   8000000L  // |raw| beyond this => over-range
 #define HX711_SETTLE_CLOCKS       25   // SCK pulses per 24-bit transfer
 
 // ---------------------------------------------------------------------------
-// Calibration - replace after the real load cell + HX711 are mounted.
-// Put CAL_REFERENCE_WEIGHT_G on the pan, note SCALE_CAL_COUNTS, solve:
-//   SCALE_CAL_COUNTS = (raw_with_weight - raw_tared) * CAL_REFERENCE_WEIGHT_G
-//                       / measured_weight_grams
+// Calibration - replace after the real load cell + HX711 are mounted, or use
+// `cal <grams>` over serial / the opt-in Wi-Fi portal.
 // ---------------------------------------------------------------------------
 #define CAL_REFERENCE_WEIGHT_G     100.0f
-#define SCALE_CAL_COUNTS           23500.0f   // raw counts per gram (factory default)
+#define SCALE_CAL_COUNTS           -2000.0f   // raw counts per gram (negative matches inverted load-cell polarity)
 #define SCALE_DEFAULT_DISPLAY_G     0.0f
+#define CAL_NVS_NAMESPACE          "scalecal"
+#define CAL_NVS_KEY_FACTOR         "counts_g"
 
 // ---------------------------------------------------------------------------
 // Kalman filter (fast 1D) applied to RAW HX711 COUNTS, before grams conversion.
 // Q = 0.02 / R = 0.15 keeps step-response latency well under 25 ms at 80 SPS.
 // ---------------------------------------------------------------------------
-#define SCALE_KALMAN_Q              0.02f
-#define SCALE_KALMAN_R              0.15f
+#define SCALE_KALMAN_Q              0.0015f  // quiet resting gain (K ~= 0.05)
+#define SCALE_KALMAN_Q_FAST         0.10f    // fast tracking gain during pours / steps (K ~= 0.33)
+#define SCALE_KALMAN_R              0.60f
 #define SCALE_KALMAN_SEED_VARIANCE  1.0f
+#define SCALE_KALMAN_ADAPT_LO_G     0.15f    // |raw - filtered| below this uses SCALE_KALMAN_Q
+#define SCALE_KALMAN_ADAPT_HI_G     0.50f    // |raw - filtered| above this uses SCALE_KALMAN_Q_FAST
+
+// Resting stability: Schmitt-trigger deadband around zero + OLED display hysteresis
+#define SCALE_ZERO_ENTER_G          0.04f    // snap to 0.00 g when |grams| <= this
+#define SCALE_ZERO_EXIT_G           0.06f    // release zero lock when |grams| >= this
+#define DISPLAY_HYSTERESIS_G        0.03f    // ignore sub-0.03 g OLED flicker on static loads
 
 // ---------------------------------------------------------------------------
 // Stability gate (scale side vibration lockout)
@@ -128,13 +138,20 @@
 #define SCALE_WIFI_SECOND_CHAN      WIFI_SECOND_CHAN_NONE
 
 // ---------------------------------------------------------------------------
-// Battery (CR2032 / CR123A Li-coin behind a resistive divider)
+// Battery (18650 Li-ion cell behind a resistive divider from 电池输出+)
 // ---------------------------------------------------------------------------
-#define BATTERY_DIVIDER_TOP_OHMS    1000000.0f
-#define BATTERY_DIVIDER_BOTTOM_OHMS 1000000.0f
-#define BATTERY_DIVIDER_TRIM        1.11f    // compensates the ESP ADC network
+#define BATTERY_DIVIDER_TOP_OHMS    220000.0f
+#define BATTERY_DIVIDER_BOTTOM_OHMS 220000.0f
+#define BATTERY_DIVIDER_TRIM        1.00f    // Arduino-ESP32 3.3 analogReadMilliVolts is calibrated
+#define BATTERY_MIN_VALID_MV        1000     // below 1.0 V -> divider not connected
 #define BATTERY_SAMPLE_INTERVAL_MS  5000
 #define BATTERY_ADC_ATTEN           ADC_11db
+
+// ---------------------------------------------------------------------------
+// Deep sleep / idle timeout (wake via GPIO1 TTP223 touch)
+// ---------------------------------------------------------------------------
+#define IDLE_SLEEP_TIMEOUT_MS       300000UL // 5 min without interaction or weight change
+#define IDLE_WEIGHT_ACTIVITY_G      0.5f     // weight change >= 0.5 g resets idle timer
 
 // ---------------------------------------------------------------------------
 // LED status patterns (milliseconds)
@@ -153,7 +170,7 @@
 #define SETUP_AP_MAX_CONNECTIONS     4
 #define SETUP_WEB_PORT               80
 #define SETUP_WEB_TASK_STACK         12288
-#define SETUP_AUTO_WHEN_UNCONFIGURED 1   // fresh unit -> AP up until Wi-Fi is saved
+#define SETUP_AUTO_WHEN_UNCONFIGURED 0   // strictly opt-in: hold touch at boot or `ap` console cmd
 #define SETUP_HOLD_BOOT_TO_ENTER     1   // hold the touch key while powering on
 #define SETUP_BOOT_HOLD_MIN_MS       1200
 #define SETUP_IDLE_TIMEOUT_MS        300000  // leave setup after 5 min idle (battery)
@@ -199,6 +216,7 @@ struct ScaleSample {
     int32_t   tareCounts;       // filtered-count tare offset
     uint32_t  seq;              // monotonically increasing sample counter
     uint8_t   batteryPct;       // 0..100, clamped
+    bool      batteryValid;     // divider connected (>= BATTERY_MIN_VALID_MV)
     bool      tareValid;        // a tare offset is in effect
     bool      autoTared;        // the boot auto tare already happened
     bool      outlierRejected;  // this sample was held back by the gate
@@ -214,3 +232,12 @@ ScaleSample stateRead(void);
 // Queues a software tare; executed by the HX711 task, which owns the Kalman
 // state. Used by the BLE tare command and by the TTP223 tap.
 void        scaleRequestTare(bool automatic);
+
+// Activity tracking, deep sleep, and runtime calibration (implemented in src/main.cpp).
+void        scaleNoteActivity(void);
+void        scaleRequestSleep(const char* reason);
+bool        scaleIsSleeping(void);
+float       scaleGetCalFactor(void);
+bool        scaleSetCalFactor(float countsPerGram);
+bool        scaleCalibrateWithKnownWeight(float knownGrams);
+void        scaleResetCalFactor(void);

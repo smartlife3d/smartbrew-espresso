@@ -4,6 +4,7 @@
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_sleep.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -63,9 +64,18 @@ button.warn{background:#b45309}
 <h1>Espresso Scale</h1><div class="sub" id="hdr">loading&hellip;</div>
 
 <div class="card">
- <h2>Live</h2>
+ <h2>Live &amp; Calibration</h2>
  <div class="live"><span class="big" id="g">--</span><span class="unit" id="u">g</span>
- <span class="unit" id="batt">battery --%</span></div>
+ <span class="unit" id="batt">battery --</span></div>
+ <div class="kv">Raw: <b id="raw">--</b> &middot; Factor: <b id="cal">--</b> counts/g</div>
+ <div class="row"><button class="ghost" onclick="doTare()">Tare (Zero)</button></div>
+ <label>Known reference weight (grams)</label>
+ <input type="text" id="calg" value="100" autocomplete="off">
+ <div class="row">
+  <button onclick="doCal()">Calibrate</button>
+  <button class="ghost" onclick="resetCal()">Reset Default</button>
+ </div>
+ <div id="callog"></div>
 </div>
 
 <div class="card">
@@ -94,17 +104,32 @@ button.warn{background:#b45309}
 <div id="log"></div></div>
 <script>
 function j(u,o){return fetch(u,o).then(r=>r.json())}
-function post(u,b){return j(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})}
+function post(u,b){return j(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b).toString()})}
 function tick(){
  j('/api/state').then(d=>{
    document.getElementById('hdr').textContent='id '+d.id+' · fw '+d.fw+' · '+d.name+' · ch '+(d.ch||1)+(d.chAuto?' (auto)':'');
    document.getElementById('g').textContent=d.g.toFixed(2);
-   document.getElementById('batt').textContent='battery '+d.batt+'%';
+   document.getElementById('batt').textContent=d.battValid?('battery '+d.batt+'%'):'battery --';
+   document.getElementById('raw').textContent=d.raw;
+   document.getElementById('cal').textContent=d.cal.toFixed(1);
    if(!document.getElementById('ssid').value)d.ssidSet&&(document.getElementById('ssid').value='');
    if(!document.getElementById('bname').value)document.getElementById('bname').value=d.name;
  }).catch(()=>{});
 }
 setInterval(tick,1000);tick();
+function doTare(){
+ post('/tare',{}).then(r=>{document.getElementById('callog').textContent=r.ok?'Tared to 0.00 g.':'Error';tick();});
+}
+function doCal(){
+ const g=document.getElementById('calg').value;
+ post('/cal',{grams:g}).then(r=>{
+  document.getElementById('callog').textContent=r.ok?('Calibrated! New factor: '+r.cal.toFixed(2)+' counts/g'):('Error: '+r.msg);
+  tick();
+ });
+}
+function resetCal(){
+ post('/cal/reset',{}).then(r=>{document.getElementById('callog').textContent='Reset to default ('+r.cal.toFixed(1)+' counts/g).';tick();});
+}
 function saveWifi(){
  const ssid=document.getElementById('ssid').value,pass=document.getElementById('pass').value;
  post('/wifi',{ssid:ssid,pass:pass}).then(r=>{
@@ -152,14 +177,46 @@ static void handleApiState() {
     }
     name[o] = '\0';
 
-    char json[350];
+    char json[420];
     snprintf(json, sizeof(json),
-             "{\"fw\":\"%s\",\"name\":\"%s\",\"id\":\"%s\",\"g\":%.2f,\"batt\":%u,"
+             "{\"fw\":\"%s\",\"name\":\"%s\",\"id\":\"%s\",\"g\":%.2f,"
+             "\"raw\":%ld,\"cal\":%.2f,\"batt\":%u,\"battValid\":%s,"
              "\"ssidSet\":%s,\"ap\":\"%s\",\"ch\":%u,\"chAuto\":%s}",
              SCALE_FW_VERSION, name, scaleIdentityShortId(),
-             (double)s.grams, (unsigned)s.batteryPct,
+             (double)s.grams, (long)s.rawCounts, (double)scaleGetCalFactor(),
+             (unsigned)s.batteryPct, s.batteryValid ? "true" : "false",
              wifiOtaHasCredentials() ? "true" : "false", s_ssid,
              (unsigned)WiFi.channel(), "false");
+    s_server.send(200, "application/json", json);
+}
+
+static void handleTare() {
+    s_lastActivity = millis();
+    scaleNoteActivity();
+    scaleRequestTare(false);
+    s_server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleCal() {
+    s_lastActivity = millis();
+    scaleNoteActivity();
+    const float grams = s_server.arg("grams").toFloat();
+    if (!scaleCalibrateWithKnownWeight(grams)) {
+        s_server.send(400, "application/json",
+                      "{\"ok\":false,\"msg\":\"tare empty pan first, then place > 1g weight\"}");
+        return;
+    }
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"cal\":%.2f}", (double)scaleGetCalFactor());
+    s_server.send(200, "application/json", json);
+}
+
+static void handleCalReset() {
+    s_lastActivity = millis();
+    scaleNoteActivity();
+    scaleResetCalFactor();
+    char json[96];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"cal\":%.2f}", (double)scaleGetCalFactor());
     s_server.send(200, "application/json", json);
 }
 
@@ -234,6 +291,9 @@ static void handleUpload() {
 static void registerRoutes() {
     s_server.on("/", HTTP_GET, handleRoot);
     s_server.on("/api/state", HTTP_GET, handleApiState);
+    s_server.on("/tare", HTTP_POST, handleTare);
+    s_server.on("/cal", HTTP_POST, handleCal);
+    s_server.on("/cal/reset", HTTP_POST, handleCalReset);
     s_server.on("/wifi", HTTP_POST, handleSetWifi);
     s_server.on("/name", HTTP_POST, handleSetName);
     s_server.on("/reboot", HTTP_POST, handleReboot);
@@ -324,21 +384,23 @@ uint32_t setupWebClientCount(void) { return (uint32_t)WiFi.softAPgetStationNum()
 
 void setupWebInit(void) {
 #if SETUP_HOLD_BOOT_TO_ENTER
-    pinMode(PIN_TOUCH_OUT, INPUT);
-    // The TTP223 output settles a little after power-up, so require the pad to
-    // still read "touched" at the END of the window rather than at the start.
-    const uint32_t start = millis();
-    const uint8_t active = TOUCH_ACTIVE_HIGH ? HIGH : LOW;
-    bool held = false;
-    while ((uint32_t)(millis() - start) < SETUP_BOOT_HOLD_MIN_MS) {
-        held = digitalRead(PIN_TOUCH_OUT) == active;
-        if (!held) break;          // released early -> normal boot
-        delay(20);
-    }
-    if (held) {
-        Serial.println(F("[setup] touch held during boot - entering setup mode"));
-        setupWebEnter();
-        return;
+    if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_GPIO) {
+        pinMode(PIN_TOUCH_OUT, INPUT);
+        // The TTP223 output settles a little after power-up, so require the pad to
+        // still read "touched" at the END of the window rather than at the start.
+        const uint32_t start = millis();
+        const uint8_t active = TOUCH_ACTIVE_HIGH ? HIGH : LOW;
+        bool held = false;
+        while ((uint32_t)(millis() - start) < SETUP_BOOT_HOLD_MIN_MS) {
+            held = digitalRead(PIN_TOUCH_OUT) == active;
+            if (!held) break;          // released early -> normal boot
+            delay(20);
+        }
+        if (held) {
+            Serial.println(F("[setup] touch held during boot - entering setup mode"));
+            setupWebEnter();
+            return;
+        }
     }
 #endif
 #if SETUP_AUTO_WHEN_UNCONFIGURED

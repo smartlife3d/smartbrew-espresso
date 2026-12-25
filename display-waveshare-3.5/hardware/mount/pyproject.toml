@@ -1,0 +1,9 @@
+[project]
+name = "waveshare-35-lelit-mount"
+version = "0.1.0"
+description = "Parametric, support-free 3D-printable landscape enclosure and slim 12° skeleton stand for the Waveshare ESP32-S3-Touch-LCD-3.5B on a Lelit Elizabeth PL92T"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "build123d>=0.10.0",
+    "trimesh>=4.0.0",
+]

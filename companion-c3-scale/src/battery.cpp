@@ -8,10 +8,10 @@ static uint8_t  s_lastPct     = 0;
 static uint32_t s_lastSample  = 0;
 static bool     s_haveSample  = false;
 
-// Piecewise-linear CR2032/CR123A discharge curve (loaded cell, ~150 mA load).
+// Piecewise-linear single-cell 18650 Li-ion discharge curve under light load.
 // [0] = millivolts, [1] = percent.
-static const uint32_t kCurveMv[]   = {2700, 2800, 2900, 3000, 3100, 3200, 3300, 3400, 3600};
-static const uint8_t  kCurvePct[]  = {  0,    3,   10,   20,   40,   60,   80,   92,  100};
+static const uint32_t kCurveMv[]   = {3000, 3300, 3500, 3650, 3750, 3850, 3950, 4050, 4180};
+static const uint8_t  kCurvePct[]  = {   0,    5,   15,   30,   50,   65,   80,   90,  100};
 static const size_t   kCurvePoints = sizeof(kCurveMv) / sizeof(kCurveMv[0]);
 
 void batteryBegin(uint8_t adcPin) {
@@ -73,3 +73,4 @@ void batteryUpdate(void) {
 
 uint32_t batteryMv(void) { return s_lastMv; }
 uint8_t  batteryPercent(void) { return s_lastPct; }
+bool     batteryValid(void) { return s_haveSample && s_lastMv >= BATTERY_MIN_VALID_MV; }

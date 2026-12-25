@@ -159,6 +159,7 @@ console commands, logs and troubleshooting, are all in [`docs/Operation.md`](doc
 
 Sub-projects have their own READMEs:
 [`display-waveshare-3.5/`](display-waveshare-3.5/README.md),
+[`display-waveshare-1.46/`](display-waveshare-1.46/README.md),
 [`companion-c3-scale/`](companion-c3-scale/README.md),
 [`simulator-esp32s3/`](simulator-esp32s3/README.md),
 [`android-app/`](android-app/README.md).
@@ -175,6 +176,7 @@ src/                     controller firmware
   network/               Wi-Fi, web server and API, UART bridge, OTA
 data/index.html          web dashboard (compiled into the firmware at build time)
 display-waveshare-3.5/   Waveshare 3.5" touch display firmware (LVGL)
+display-waveshare-1.46/  Waveshare 1.46" round touch display firmware (LVGL, simplified UI)
 companion-c3-scale/      ESP32-C3 + HX711 Bluetooth scale
 simulator-esp32s3/       hardware-in-the-loop simulator and host regression tests
 android-app/             Android companion app (wraps the web dashboard)

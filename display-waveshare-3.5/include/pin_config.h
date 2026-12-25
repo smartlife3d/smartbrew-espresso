@@ -26,3 +26,10 @@
 // Display dimensions in Landscape
 #define SCREEN_WIDTH      480
 #define SCREEN_HEIGHT     320
+
+// Landscape orientation default (overridable at runtime via Settings -> Screen Rotation):
+// DISPLAY_ROTATE_180 = 0 -> USB-C on RIGHT (default)
+// DISPLAY_ROTATE_180 = 1 -> USB-C on LEFT  (rotated 180 deg)
+#ifndef DISPLAY_ROTATE_180
+#define DISPLAY_ROTATE_180 0
+#endif

@@ -87,10 +87,20 @@ Apache-2.0 text: [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
 - **License:** Apache-2.0 (SPDX header in the source; full text in the folder's `LICENSE`).
 - **Copyright:** © Waveshare Electronics Co., Ltd.
 
-### TCA9554 port-expander driver — `display-waveshare-3.5/src/TCA9554.cpp`, `include/TCA9554.h`
+### TCA9554 port-expander driver — `display-waveshare-3.5/` and `display-waveshare-1.46/` (`src/TCA9554.cpp`, `include/TCA9554.h`)
 - **Origin:** [RobTillaart/TCA9554](https://github.com/RobTillaart/TCA9554) v0.1.2.
 - **License:** MIT, see [`LICENSES/MIT-TCA9554.txt`](LICENSES/MIT-TCA9554.txt).
 - **Copyright:** © 2025–2026 Rob Tillaart.
+
+### SPD2010 LCD driver — `display-waveshare-1.46/src/esp_lcd_spd2010.c`, `include/esp_lcd_spd2010.h`
+- **Origin:** Espressif Systems `esp_lcd_spd2010` driver as distributed in [waveshareteam/ESP32-S3-Touch-LCD-1.46](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.46).
+- **License:** Apache-2.0 (`LICENSES/Apache-2.0.txt`, SPDX header in source).
+- **Copyright:** © 2023 Espressif Systems (Shanghai) CO LTD.
+
+### SPD2010 touch driver — `display-waveshare-1.46/src/touch_spd2010.cpp`, `include` / `src/touch_spd2010.h`
+- **Origin:** Protocol adapted from Waveshare's `Touch_SPD2010` example in [waveshareteam/ESP32-S3-Touch-LCD-1.46](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.46) with added I²C bounds checking and loop caps.
+- **License:** Apache-2.0 (`LICENSES/Apache-2.0.txt`).
+- **Copyright:** © Waveshare Electronics Co., Ltd.
 
 ### 5×7 OLED font — `companion-c3-scale/src/ssd1306.cpp`
 - The `kFont5x7` table is a variant of the widely shared classic 5×7 character-LCD glyph set.

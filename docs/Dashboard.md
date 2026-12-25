@@ -9,6 +9,7 @@ stop or change the shot. Three screens are available:
 | Web dashboard | A single page served by the controller, for any phone, tablet or computer browser | Built into the firmware |
 | Android app | The same dashboard in a full-screen app, made for the Amazon Echo Show 5 | [`../android-app/README.md`](../android-app/README.md) |
 | Waveshare display | A 3.5" touch screen with its own firmware and layout | [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md) |
+| Waveshare 1.46" round display | A simplified 1.46" circular touch screen (profile picker, weight, key metrics, Start/Stop) | [`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md) |
 
 Building and flashing these is covered in [Operation.md](Operation.md). How the controller makes
 its decisions is covered in [Architecture.md](Architecture.md).

@@ -1,7 +1,10 @@
 #include "ssd1306.h"
 
 #include <Wire.h>
+#include <math.h>
 #include <string.h>
+
+#include "scale_config.h"
 
 // Classic 5x7 ASCII font (a variant of the common character-LCD glyph set; see THIRD_PARTY.md
 // for attribution), column-major, bit 0 = top pixel row, covers
@@ -113,8 +116,13 @@ static const uint8_t kInitCmds[] = {
     0x40,             // start line 0
     0x8D, 0x14,       // charge pump enable
     0x20, 0x00,       // horizontal addressing mode
+#if SSD1306_FLIP_180
+    0xA0,             // segment remap (flipped 180)
+    0xC0,             // COM scan direction (flipped 180)
+#else
     0xA1,             // segment remap (column 0 = right)
     0xC8,             // COM scan direction (row 0 = bottom)
+#endif
     0xDA, 0x02,       // COM pins for 128x32
     0x81, 0xCF,       // contrast
     0xD9, 0xF1,       // pre-charge
@@ -183,7 +191,15 @@ bool Ssd1306::begin(uint8_t sdaPin, uint8_t sclPin, uint8_t contrast) {
 void Ssd1306::displayOn(bool on) {
     if (on == _panelOn) return;
     _panelOn = on;
-    command(on ? 0xAF : 0xAE);
+    if (on) {
+        command(0x8D);
+        command(0x14);   // enable charge pump
+        command(0xAF);   // display on
+    } else {
+        command(0xAE);   // display off
+        command(0x8D);
+        command(0x10);   // disable charge pump for deep sleep
+    }
 }
 
 void Ssd1306::clear() {
@@ -263,16 +279,16 @@ void Ssd1306::drawNumberRight(int xRight, int y, float value, uint8_t decimals,
                               uint8_t scale, bool showSign) {
     char buf[20];
     if (decimals > 3) decimals = 3;
-    const uint32_t magnitude = (uint32_t)(value < 0.0f ? -value : value);
+    uint32_t divisor = 1;
+    for (uint8_t i = 0; i < decimals; i++) divisor *= 10;
+    const uint32_t scaled = (uint32_t)(fabsf(value) * (float)divisor + 0.5f);
+    const char* sign = (showSign && value < 0.0f && scaled > 0) ? "-" : "";
     if (decimals == 0) {
-        snprintf(buf, sizeof(buf), showSign ? "%s%lu" : "%lu",
-                 (value < 0.0f ? "-" : ""), (unsigned long)magnitude);
+        snprintf(buf, sizeof(buf), "%s%lu", sign, (unsigned long)scaled);
     } else {
-        uint32_t divisor = 1;
-        for (uint8_t i = 0; i < decimals; i++) divisor *= 10;
-        snprintf(buf, sizeof(buf), showSign ? "%s%lu.%0*lu" : "%lu.%0*lu",
-                 (value < 0.0f ? "-" : ""), (unsigned long)(magnitude / divisor),
-                 (int)decimals, (unsigned long)(magnitude % divisor));
+        snprintf(buf, sizeof(buf), "%s%lu.%0*lu", sign,
+                 (unsigned long)(scaled / divisor),
+                 (int)decimals, (unsigned long)(scaled % divisor));
     }
     drawTextRight(xRight, y, buf, scale, false);
 }
@@ -300,12 +316,11 @@ void Ssd1306::columnAddress(int col) {
 void Ssd1306::flush() {
     if (!_present || !_panelOn) return;
 
-    command(0x21);        // column range 0..127
-    command(0);
-    command(SSD1306_WIDTH - 1);
-    command(0x22);        // page range 0..3
-    command(0);
-    command(SSD1306_PAGES - 1);
+    static const uint8_t kAddrCmds[] = {
+        0x21, 0, SSD1306_WIDTH - 1,   // column range 0..127
+        0x22, 0, SSD1306_PAGES - 1,   // page range 0..3
+    };
+    commands(kAddrCmds, sizeof(kAddrCmds));
 
     static const uint8_t kChunk = 32;
     for (uint8_t page = 0; page < SSD1306_PAGES; page++) {

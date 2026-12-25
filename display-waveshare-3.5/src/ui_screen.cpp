@@ -1,4 +1,5 @@
 #include "ui_screen.h"
+#include "display_driver.h"
 #include <algorithm>
 #include <cmath>
 
@@ -95,6 +96,10 @@ static lv_obj_t* history_list       = nullptr;
 
 static lv_obj_t* btn_toggle_sim     = nullptr;
 static lv_obj_t* lbl_sim_btn        = nullptr;
+
+static lv_obj_t* lbl_set_rot_status = nullptr;
+static lv_obj_t* btn_toggle_rot     = nullptr;
+static lv_obj_t* lbl_rot_btn        = nullptr;
 
 // Internal state tracking
 static bool is_brewing_active  = false;
@@ -534,6 +539,34 @@ static void dropdown_profile_event_cb(lv_event_t* e) {
     }
 }
 
+static void syncRotationUiState() {
+    const bool rot180 = getDisplayRotate180();
+    if (lbl_set_rot_status) {
+        lv_label_set_text(lbl_set_rot_status, rot180 ? "USB-C Left (180 deg)" : "USB-C Right (0 deg)");
+        lv_obj_set_style_text_color(lbl_set_rot_status, lv_color_hex(rot180 ? 0x38bdf8 : 0x94a3b8), 0);
+    }
+    if (btn_toggle_rot && lbl_rot_btn) {
+        if (rot180) {
+            lv_label_set_text(lbl_rot_btn, LV_SYMBOL_REFRESH " 180 DEG: ON");
+            lv_obj_set_style_bg_color(btn_toggle_rot, lv_color_hex(0x00f0ff), 0);
+            lv_obj_set_style_border_color(btn_toggle_rot, lv_color_hex(0x00f0ff), 0);
+            lv_obj_set_style_text_color(lbl_rot_btn, lv_color_hex(0x07090e), 0);
+        } else {
+            lv_label_set_text(lbl_rot_btn, LV_SYMBOL_REFRESH " 180 DEG: OFF");
+            lv_obj_set_style_bg_color(btn_toggle_rot, lv_color_hex(0x1e293b), 0);
+            lv_obj_set_style_border_color(btn_toggle_rot, lv_color_hex(0x334155), 0);
+            lv_obj_set_style_text_color(lbl_rot_btn, lv_color_hex(0x94a3b8), 0);
+        }
+    }
+}
+
+static void btn_toggle_rot_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        setDisplayRotate180(!getDisplayRotate180());
+        syncRotationUiState();
+    }
+}
+
 static void btn_toggle_sim_cb(lv_event_t* e) {
     if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
         bool newState = !isSimulationMode();
@@ -740,6 +773,7 @@ static void btn_settings_event_cb(lv_event_t* e) {
             if (host_modal) lv_obj_add_flag(host_modal, LV_OBJ_FLAG_HIDDEN);
             showHostKeyboard(false);
             refreshSettingsModalLabels(last_mcu_conn);
+            syncRotationUiState();
             lv_obj_clear_flag(settings_modal, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(settings_modal);
         } else {
@@ -881,8 +915,8 @@ static void createSettingsModal(lv_obj_t* parentScr) {
 
     // Modal Header
     lv_obj_t* modal_hdr = lv_obj_create(settings_modal);
-    lv_obj_set_size(modal_hdr, 448, 36);
-    lv_obj_align(modal_hdr, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_set_size(modal_hdr, 448, 30);
+    lv_obj_align(modal_hdr, LV_ALIGN_TOP_MID, 0, 2);
     lv_obj_set_style_bg_opa(modal_hdr, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(modal_hdr, 0, 0);
     lv_obj_set_style_pad_all(modal_hdr, 0, 0);
@@ -900,7 +934,7 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_set_style_bg_color(btn_close, lv_color_hex(0x0284c7), 0);
     lv_obj_set_style_bg_color(btn_close, lv_color_hex(0x0369a1), LV_STATE_PRESSED);
     lv_obj_set_style_radius(btn_close, 6, 0);
-    lv_obj_set_ext_click_area(btn_close, 14);
+    lv_obj_set_ext_click_area(btn_close, 10);
     lv_obj_add_event_cb(btn_close, btn_close_settings_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t* lbl_close = lv_label_create(btn_close);
@@ -911,18 +945,19 @@ static void createSettingsModal(lv_obj_t* parentScr) {
 
     auto createSettingRow = [](lv_obj_t* parent, lv_coord_t yPos) -> lv_obj_t* {
         lv_obj_t* row = lv_obj_create(parent);
-        lv_obj_set_size(row, 448, 48);
+        lv_obj_set_size(row, 448, 44);
         lv_obj_align(row, LV_ALIGN_TOP_MID, 0, yPos);
         lv_obj_set_style_bg_color(row, lv_color_hex(0x0f172a), 0);
         lv_obj_set_style_border_color(row, lv_color_hex(0x1e293b), 0);
         lv_obj_set_style_border_width(row, 1, 0);
         lv_obj_set_style_radius(row, 6, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         return row;
     };
 
-    // Row 1: Wi-Fi Status & Phone Portal Button (y=54 for generous gap below close button)
-    lv_obj_t* r1 = createSettingRow(settings_modal, 54);
+    // Row 1: Wi-Fi Status & Reset Wifi Button
+    lv_obj_t* r1 = createSettingRow(settings_modal, 40);
     lbl_set_wifi_status = lv_label_create(r1);
     lv_label_set_text(lbl_set_wifi_status, "Wi-Fi: Connecting...");
     lv_obj_set_style_text_font(lbl_set_wifi_status, &lv_font_montserrat_12, 0);
@@ -932,7 +967,7 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_align(lbl_set_wifi_status, LV_ALIGN_LEFT_MID, 8, 0);
 
     btn_reset_wifi = lv_btn_create(r1);
-    lv_obj_set_size(btn_reset_wifi, 140, 34);
+    lv_obj_set_size(btn_reset_wifi, 140, 32);
     lv_obj_align(btn_reset_wifi, LV_ALIGN_RIGHT_MID, -4, 0);
     lv_obj_set_style_bg_color(btn_reset_wifi, lv_color_hex(0x1e293b), 0);
     lv_obj_set_style_border_color(btn_reset_wifi, lv_color_hex(0x00f0ff), 0);
@@ -948,15 +983,14 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_center(lbl_reset_wifi_btn);
 
     // Row 2: Controller Host/IP + Select Host Button
-    lv_obj_t* r2 = createSettingRow(settings_modal, 108);
-    lv_obj_set_style_pad_ver(r2, 0, 0);
+    lv_obj_t* r2 = createSettingRow(settings_modal, 89);
     lbl_set_mcu_ip = lv_label_create(r2);
     lv_label_set_text(lbl_set_mcu_ip, "Host: ...");
     lv_obj_set_style_text_font(lbl_set_mcu_ip, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(lbl_set_mcu_ip, lv_color_hex(0x38bdf8), 0);
     lv_obj_set_width(lbl_set_mcu_ip, 272);
     lv_label_set_long_mode(lbl_set_mcu_ip, LV_LABEL_LONG_DOT);
-    lv_obj_align(lbl_set_mcu_ip, LV_ALIGN_TOP_LEFT, 8, 6);
+    lv_obj_align(lbl_set_mcu_ip, LV_ALIGN_TOP_LEFT, 8, 5);
 
     lbl_set_mcu_status = lv_label_create(r2);
     lv_label_set_text(lbl_set_mcu_status, "Searching for host...");
@@ -964,10 +998,10 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_set_style_text_color(lbl_set_mcu_status, lv_color_hex(0x94a3b8), 0);
     lv_obj_set_width(lbl_set_mcu_status, 272);
     lv_label_set_long_mode(lbl_set_mcu_status, LV_LABEL_LONG_DOT);
-    lv_obj_align(lbl_set_mcu_status, LV_ALIGN_BOTTOM_LEFT, 8, -5);
+    lv_obj_align(lbl_set_mcu_status, LV_ALIGN_BOTTOM_LEFT, 8, -4);
 
     btn_select_host = lv_btn_create(r2);
-    lv_obj_set_size(btn_select_host, 140, 34);
+    lv_obj_set_size(btn_select_host, 140, 32);
     lv_obj_align(btn_select_host, LV_ALIGN_RIGHT_MID, -4, 0);
     lv_obj_set_style_bg_color(btn_select_host, lv_color_hex(0x1e293b), 0);
     lv_obj_set_style_border_color(btn_select_host, lv_color_hex(0x00f0ff), 0);
@@ -983,7 +1017,7 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_center(lbl_sel_host_btn);
 
     // Row 3: Flush Duration
-    lv_obj_t* r3 = createSettingRow(settings_modal, 162);
+    lv_obj_t* r3 = createSettingRow(settings_modal, 138);
     lv_obj_t* lbl_f_title = lv_label_create(r3);
     lv_label_set_text(lbl_f_title, "Grouphead Flush Duration");
     lv_obj_set_style_text_font(lbl_f_title, &lv_font_montserrat_12, 0);
@@ -991,7 +1025,7 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_align(lbl_f_title, LV_ALIGN_LEFT_MID, 8, 0);
 
     dd_flush_dur = lv_dropdown_create(r3);
-    lv_obj_set_size(dd_flush_dur, 160, 34);
+    lv_obj_set_size(dd_flush_dur, 160, 32);
     lv_obj_align(dd_flush_dur, LV_ALIGN_RIGHT_MID, -4, 0);
     lv_dropdown_set_options(dd_flush_dur, "3 Seconds\n5 Seconds\n8 Seconds");
     lv_dropdown_set_selected(dd_flush_dur, 1);
@@ -1002,16 +1036,45 @@ static void createSettingsModal(lv_obj_t* parentScr) {
     lv_obj_set_ext_click_area(dd_flush_dur, 6);
     lv_obj_add_event_cb(dd_flush_dur, dd_flush_dur_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    // Row 4: Simulation Mode (SIM Mode)
-    lv_obj_t* r4 = createSettingRow(settings_modal, 216);
-    lv_obj_t* lbl_sim_title = lv_label_create(r4);
+    // Row 4: Screen Rotation (180 deg flip to swap USB-C side)
+    lv_obj_t* r4 = createSettingRow(settings_modal, 187);
+    lv_obj_t* lbl_rot_title = lv_label_create(r4);
+    lv_label_set_text(lbl_rot_title, "Screen Rotation");
+    lv_obj_set_style_text_font(lbl_rot_title, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(lbl_rot_title, lv_color_hex(0xffffff), 0);
+    lv_obj_align(lbl_rot_title, LV_ALIGN_TOP_LEFT, 8, 5);
+
+    lbl_set_rot_status = lv_label_create(r4);
+    lv_label_set_text(lbl_set_rot_status, "USB-C Right (0 deg)");
+    lv_obj_set_style_text_font(lbl_set_rot_status, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_set_rot_status, lv_color_hex(0x94a3b8), 0);
+    lv_obj_align(lbl_set_rot_status, LV_ALIGN_BOTTOM_LEFT, 8, -4);
+
+    btn_toggle_rot = lv_btn_create(r4);
+    lv_obj_set_size(btn_toggle_rot, 160, 32);
+    lv_obj_align(btn_toggle_rot, LV_ALIGN_RIGHT_MID, -4, 0);
+    lv_obj_set_style_bg_color(btn_toggle_rot, lv_color_hex(0x1e293b), 0);
+    lv_obj_set_style_border_color(btn_toggle_rot, lv_color_hex(0x334155), 0);
+    lv_obj_set_style_border_width(btn_toggle_rot, 1, 0);
+    lv_obj_set_style_radius(btn_toggle_rot, 6, 0);
+    lv_obj_set_ext_click_area(btn_toggle_rot, 6);
+    lv_obj_add_event_cb(btn_toggle_rot, btn_toggle_rot_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_rot_btn = lv_label_create(btn_toggle_rot);
+    lv_obj_set_style_text_font(lbl_rot_btn, &lv_font_montserrat_10, 0);
+    lv_obj_center(lbl_rot_btn);
+    syncRotationUiState();
+
+    // Row 5: Simulation Mode (SIM Mode)
+    lv_obj_t* r5 = createSettingRow(settings_modal, 236);
+    lv_obj_t* lbl_sim_title = lv_label_create(r5);
     lv_label_set_text(lbl_sim_title, "Simulation Mode (SIM)");
     lv_obj_set_style_text_font(lbl_sim_title, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(lbl_sim_title, lv_color_hex(0xffffff), 0);
     lv_obj_align(lbl_sim_title, LV_ALIGN_LEFT_MID, 8, 0);
 
-    btn_toggle_sim = lv_btn_create(r4);
-    lv_obj_set_size(btn_toggle_sim, 160, 34);
+    btn_toggle_sim = lv_btn_create(r5);
+    lv_obj_set_size(btn_toggle_sim, 160, 32);
     lv_obj_align(btn_toggle_sim, LV_ALIGN_RIGHT_MID, -4, 0);
     lv_obj_set_style_bg_color(btn_toggle_sim, lv_color_hex(0x1e293b), 0);
     lv_obj_set_style_border_color(btn_toggle_sim, lv_color_hex(0x334155), 0);

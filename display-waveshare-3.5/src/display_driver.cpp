@@ -1,5 +1,7 @@
 #include "display_driver.h"
 #include "TCA9554.h"
+#include <Preferences.h>
+#include <string.h>
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
 
@@ -8,6 +10,7 @@ Arduino_GFX *gfx = nullptr;
 static XPowersPMU power;
 
 static bool touch_online = false;
+static bool s_rotate_180 = (DISPLAY_ROTATE_180 != 0);
 
 // Timestamp of the last touch the AXS15231B panel reported.  The screen saver
 // uses it to decide when the display has been idle for long enough.
@@ -36,14 +39,31 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
         const int32_t src_stride = x2 - x1 + 1;
         constexpr int32_t TILE = 16;
 
-        for (int32_t ty = y1; ty <= y2; ty += TILE) {
-            const int32_t ly_end = (ty + TILE - 1 < y2) ? (ty + TILE - 1) : y2;
-            for (int32_t tx = x1; tx <= x2; tx += TILE) {
-                const int32_t lx_end = (tx + TILE - 1 < x2) ? (tx + TILE - 1) : x2;
-                for (int32_t lx = tx; lx <= lx_end; ++lx) {
-                    lv_color_t *dst_row = &rotated_fb[lx * 320];
-                    for (int32_t ly = ty; ly <= ly_end; ++ly) {
-                        dst_row[319 - ly] = color_p[(ly - y1) * src_stride + (lx - x1)];
+        if (s_rotate_180) {
+            // 90-degree CCW rotation into native 320x480 portrait panel (USB-C on LEFT)
+            for (int32_t ty = y1; ty <= y2; ty += TILE) {
+                const int32_t ly_end = (ty + TILE - 1 < y2) ? (ty + TILE - 1) : y2;
+                for (int32_t tx = x1; tx <= x2; tx += TILE) {
+                    const int32_t lx_end = (tx + TILE - 1 < x2) ? (tx + TILE - 1) : x2;
+                    for (int32_t lx = tx; lx <= lx_end; ++lx) {
+                        lv_color_t *dst_row = &rotated_fb[((SCREEN_WIDTH - 1) - lx) * SCREEN_HEIGHT];
+                        for (int32_t ly = ty; ly <= ly_end; ++ly) {
+                            dst_row[ly] = color_p[(ly - y1) * src_stride + (lx - x1)];
+                        }
+                    }
+                }
+            }
+        } else {
+            // 90-degree CW rotation into native 320x480 portrait panel (USB-C on RIGHT, default)
+            for (int32_t ty = y1; ty <= y2; ty += TILE) {
+                const int32_t ly_end = (ty + TILE - 1 < y2) ? (ty + TILE - 1) : y2;
+                for (int32_t tx = x1; tx <= x2; tx += TILE) {
+                    const int32_t lx_end = (tx + TILE - 1 < x2) ? (tx + TILE - 1) : x2;
+                    for (int32_t lx = tx; lx <= lx_end; ++lx) {
+                        lv_color_t *dst_row = &rotated_fb[lx * SCREEN_HEIGHT];
+                        for (int32_t ly = ty; ly <= ly_end; ++ly) {
+                            dst_row[(SCREEN_HEIGHT - 1) - ly] = color_p[(ly - y1) * src_stride + (lx - x1)];
+                        }
                     }
                 }
             }
@@ -75,8 +95,16 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
         g_last_touch_ms = millis();
         g_touch_down = true;
         // Native touch: coords[0].x in 0..319, coords[0].y in 0..479
-        int16_t lx = touch_data.coords[0].y;
-        int16_t ly = 319 - touch_data.coords[0].x;
+        int16_t lx, ly;
+        if (s_rotate_180) {
+            // USB-C on LEFT (180 deg)
+            lx = (SCREEN_WIDTH - 1) - touch_data.coords[0].y;
+            ly = touch_data.coords[0].x;
+        } else {
+            // USB-C on RIGHT (0 deg, default)
+            lx = touch_data.coords[0].y;
+            ly = (SCREEN_HEIGHT - 1) - touch_data.coords[0].x;
+        }
         if (lx < 0) lx = 0;
         if (lx >= SCREEN_WIDTH) lx = SCREEN_WIDTH - 1;
         if (ly < 0) ly = 0;
@@ -89,7 +117,33 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
     }
 }
 
+void setDisplayRotate180(bool rotate180) {
+    if (s_rotate_180 == rotate180) return;
+    s_rotate_180 = rotate180;
+    Preferences prefs;
+    prefs.begin("sb_display", false);
+    prefs.putBool("rot_180", rotate180);
+    prefs.end();
+    if (lv_scr_act() != nullptr) {
+        lv_obj_invalidate(lv_scr_act());
+    }
+    Serial.printf("[Display] Rotation set to %s.\n",
+                  rotate180 ? "USB-C Left, 180 deg" : "USB-C Right, 0 deg");
+}
+
+bool getDisplayRotate180() {
+    return s_rotate_180;
+}
+
 void initDisplayAndTouch() {
+    // Load saved landscape flip preference (default USB-C on RIGHT)
+    {
+        Preferences prefs;
+        prefs.begin("sb_display", true);
+        s_rotate_180 = prefs.getBool("rot_180", (DISPLAY_ROTATE_180 != 0));
+        prefs.end();
+    }
+
     Serial.println("[Display] Initializing I2C bus (400kHz Fast-mode)...");
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     Wire.setClock(400000);
@@ -210,6 +264,7 @@ void initDisplayAndTouch() {
     if (!disp_draw_buf1 || !disp_draw_buf2 || !rotated_fb) {
         Serial.println("[Display] Error: Failed to allocate framebuffers in PSRAM!");
     } else {
+        memset(rotated_fb, 0, BUF_PIXELS * sizeof(lv_color_t));
         Serial.println("[Display] Successfully allocated 3x 300 KB buffers in PSRAM.");
     }
 
@@ -232,5 +287,6 @@ void initDisplayAndTouch() {
     indev_drv.read_cb = my_touchpad_read;
     lv_indev_drv_register(&indev_drv);
 
-    Serial.println("[Display] Waveshare 3.5B LCD & Touch ready with LVGL (480x320).");
+    Serial.printf("[Display] Waveshare 3.5B LCD & Touch ready with LVGL (480x320, %s).\n",
+                  s_rotate_180 ? "USB-C Left, 180 deg" : "USB-C Right, 0 deg");
 }

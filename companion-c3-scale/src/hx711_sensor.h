@@ -15,7 +15,7 @@ public:
 
     void  reset();              // drop the estimate (next update re-seeds)
     void  seed(float value);    // re-seed with a known value (tare / boot)
-    float update(float z);      // feed a measurement, returns the estimate
+    float update(float z, float qOverride = -1.0f);      // feed a measurement, returns the estimate
     float value() const { return _x; }
     float variance() const { return _p; }
     bool  primed() const { return _primed; }
@@ -54,12 +54,17 @@ public:
     }
 
     // Converts a filtered count to grams.
-    float    toGrams(float filteredCounts) const { return filteredCounts / SCALE_CAL_COUNTS; }
+    void     setCalFactor(float countsPerGram) {
+        if (countsPerGram <= -10.0f || countsPerGram >= 10.0f) _calCounts = countsPerGram;
+    }
+    float    calFactor() const { return _calCounts; }
+    float    toGrams(float filteredCounts) const { return filteredCounts / _calCounts; }
 
 private:
     uint8_t  _dout, _sck;
     int32_t  _lastRaw;
     float    _filtered;
+    float    _calCounts;
     uint32_t _timeouts;
     uint32_t _consecTimeouts;
     Kalman1D _kalman;
