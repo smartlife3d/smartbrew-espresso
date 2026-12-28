@@ -9,8 +9,11 @@ license applies.
 The project's own code is licensed under the terms in [`LICENSE`](LICENSE). Nothing listed below
 is relicensed by that: every third-party component keeps its own license.
 
-Full license texts that are not shipped inside a component's own folder are in
-[`LICENSES/`](LICENSES/).
+Full license texts for vendored components that are not shipped inside a component's own folder,
+together with shared third-party license texts (`Apache-2.0`, `LGPL-2.1`, `LGPL-3.0`, `OFL-1.1`),
+are in [`LICENSES/`](LICENSES/). Build-time dependencies fetched by PlatformIO and Gradle also ship
+their own per-project `LICENSE` and copyright notice files inside their downloaded packages (for
+example, the MIT notices for `ArduinoJson` and `LVGL`).
 
 ---
 
@@ -34,11 +37,19 @@ distribute when you share a binary.
 | [arduinoWebSockets](https://github.com/Links2004/arduinoWebSockets) | display | LGPL-2.1 | Markus Sattler and contributors |
 
 **LGPL components.** The Arduino core, ESPAsyncWebServer, AsyncTCP and arduinoWebSockets are
-LGPL. A firmware image that contains them may be distributed provided the recipient can obtain
-the corresponding source of the LGPL parts and can rebuild and reflash the image with a modified
-version of them. This repository publishes the complete source of every firmware and the build
-configuration, and the boards can be reflashed over USB, which satisfies that. If you distribute
-devices with this firmware, do not lock the bootloader or flash against reflashing.
+licensed under LGPL-2.1 or LGPL-3.0. Anyone distributing compiled firmware images or pre-flashed
+devices containing them is responsible for meeting the applicable LGPL obligations (as well as
+GPL-3.0-or-later obligations for SmartBrew's own code), including providing required copyright and
+license notices, the applicable license texts, and corresponding source code (or a valid written
+offer) so recipients can rebuild and reflash a modified version. This repository publishes the
+source code and build configuration to help make rebuilding possible; if you distribute binaries or
+devices, include the required notices/license texts and do not lock the bootloader or flash against
+reflashing.
+
+LGPL texts: [`LICENSES/LGPL-2.1.txt`](LICENSES/LGPL-2.1.txt),
+[`LICENSES/LGPL-3.0.txt`](LICENSES/LGPL-3.0.txt). MIT build-time libraries (`ArduinoJson`, `LVGL`)
+include their own per-project `LICENSE` and copyright notice files in the packages downloaded by
+PlatformIO.
 
 ### Android app (Gradle)
 

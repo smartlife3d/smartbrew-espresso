@@ -1,23 +1,32 @@
 # Smart Brew Controller
 
-A pressure and flow profiling controller for espresso machines that already have their own logic
-board and a momentary brew button (for example Gemilai 3007L, Lelit Elizabeth/Mara/Victoria,
-Breville/Sage and Gaggia digital models).
+A pressure and flow profiling controller for espresso machines that have a **vibratory pump**,
+a **switched AC pump feed**, their own logic board, and a low-voltage **momentary brew button**.
+Only the **Gemilai 3007L** has been tested. Other machines have not been tested and require
+verifying before building that they have a vibratory pump, a switched AC pump feed (see
+[`docs/Hardware.md`](docs/Hardware.md#62-pump-power-and-zero-cross-robotdyn-dimmer)), and a
+low-voltage momentary brew button read by the machine's control board. **Not supported:**
+rotary-pump machines, and mechanical-lever machines (such as E61 lever machines like the Lelit
+Mara) that do not use a low-voltage momentary brew button.
 
-It replaces nothing. The machine keeps its boiler control, 3-way solenoid, autofill and safety
-cut-outs. The controller adds a TRIAC stage in the pump feed, a pressure transducer on the brew
-line and an isolated relay across the brew button. That lets it press the button, then run the pump
-along a multi-phase pressure or flow profile and stop the shot on weight from a Bluetooth scale.
+It replaces nothing. The machine keeps its boiler control, 3-way solenoid, safety cut-outs and
+autofill logic (note that because pump power passes through the controller's TRIAC, controller
+power loss or a fault stops the pump — including pump-driven boiler autofill; see below). The
+controller adds a TRIAC stage in the pump feed, a pressure transducer on the brew line and an
+isolated relay across the brew button. That lets it press the button, then run the pump along a
+multi-phase pressure or flow profile and stop the shot on weight from a Bluetooth scale.
 
-[![A real shot on the web dashboard: pre-infusion at 3 bar, extraction at 9 bar, the weight climbing to the 36 g target and the shot stopping on weight. Click to play the video.](docs/images/brew-video-poster.jpg)](docs/video/brew-video.mp4)
-<sub>**A real shot, start to finish** (51 s video, click to play). Pre-infusion at 3 bar, extraction at
+[![A real shot on the web dashboard: pre-infusion at 3 bar, extraction at 9 bar, the weight climbing to the 36 g target and the shot stopping on weight. Click to open or download the MP4 video.](docs/images/brew-video-poster.jpg)](docs/video/brew-video.mp4)
+<sub>**A real shot, start to finish** (51 s MP4 video — click to open or download). Pre-infusion at 3 bar, extraction at
 9 bar, then the Bluetooth scale stops the shot at the 36 g target. Cyan is the measured pressure,
 purple the weight in the cup, the dashed yellow line the flow the scale measures.</sub>
 
 > **⚠ Mains voltage.** This project switches the pump's 110/230 V AC supply and is wired into a
 > machine that holds a pressurised boiler. Wrong wiring can cause electric shock, fire, or a
-> scalding release of hot water or steam. Only build it if you are competent to work on mains
-> equipment, keep the machine unplugged while you work on it, and read
+> scalding release of hot water or steam. Because pump power runs through the controller's TRIAC,
+> if the controller is unpowered or holds the gate off after a fault, the pump will not run —
+> including boiler autofill on machines that use the pump for autofill. Only build it if you are
+> competent to work on mains equipment, keep the machine unplugged while you work on it, and read
 > [`docs/Hardware.md`](docs/Hardware.md) first. Modifying your machine will probably void its
 > warranty. The project is provided as is, without warranty (see [`LICENSE`](LICENSE)), and you
 > use it at your own risk.
@@ -64,8 +73,9 @@ make it better (see [Contributing](#contributing)).
 - **Safety.** Pre-brew hardware check and verified tare; over-pressure, sensor-fault, lost
   zero-cross and maximum-time cut-offs; the power stage is disarmed during firmware updates.
 - **Clients.** A web dashboard served by the controller (also installable as a PWA), an Android
-  app for the Amazon Echo Show 5, and a Waveshare 3.5" touch display. All of them show the live
-  pressure, the modelled and measured flow, and the weight. The last 15 shots, with their
+  app for the Amazon Echo Show 5, and Waveshare touch displays (3.5", 2.0" landscape, and 1.46"
+  round). All of them show live shot state and control brewing; the web dashboard, Android app, and
+  3.5" display also show live pressure, flow, and weight curves. The last 15 shots, with their
   curves, are kept in a brew ledger on the controller.
 - **Works without a client.** Profiles, interlocks and the weight stop all run on the controller,
   so a display or phone that disconnects mid-shot changes nothing.
@@ -110,9 +120,9 @@ holds the RobotDyn AC dimmer and a 5 V mains power supply. The cases are in
 | Power stage | RobotDyn AC dimmer module (zero-cross output + TRIAC gate) |
 | Pressure | 0.5–4.5 V transducer (1.2 or 1.6 MPa) through a 10 k/20 k divider, ADS1115 or the internal ADC |
 | Brew button | TLP222A / AQY212EH PhotoMOS relay (or PC817) across the machine's button |
-| Pumps | Ulka EX5/EP5, Ulka EX4/EP4, Olab Silent Green, or custom parameters |
+| Pumps | Vibratory pumps only: Ulka EX5/EP5, Ulka EX4/EP4, Olab Silent Green, or custom parameters (rotary pumps unsupported) |
 | Scales (BLE) | Bookoo Themis, Timemore Black Mirror, Acaia Lunar/Pearl/Pyxis, Felicita, Decent, Cocinare, and the companion ESP32-C3 scale in this repo |
-| Displays | Web browser / PWA, Android (Echo Show 5), Waveshare ESP32-S3-Touch-LCD-3.5B |
+| Displays | Web browser / PWA, Android (Echo Show 5), Waveshare ESP32-S3-Touch-LCD-3.5B, 2.0 (landscape), and 1.46 (round) |
 
 Parts list, wiring, GPIO map and first power-up checks: [`docs/Hardware.md`](docs/Hardware.md).
 
@@ -120,23 +130,52 @@ Parts list, wiring, GPIO map and first power-up checks: [`docs/Hardware.md`](doc
 
 - **A compact circuit board.** The prototype lives in two boxes on the outside of the machine. A
   dedicated board that combines the controller, the power stage and the power supply, and is small
-  enough to fit inside the machine, is being designed.
+  enough to fit inside the machine, is being designed. The compact PCB hardware design is
+  **proprietary / all rights reserved**: its design files are not included in this repository, no
+  license to the PCB design is granted here, and buying a physical board (if offered) grants use of
+  that board only. All software and firmware in this repository remain open source
+  (`GPL-3.0-or-later`).
 
 ## Quick start
 
 You need [PlatformIO](https://platformio.org/) (CLI or the VS Code extension).
 
 ```bash
+git clone https://github.com/smartlife3d/smartbrew-espresso.git
+cd smartbrew-espresso
+```
+
+**macOS / Linux:**
+
+```bash
 ./flash.sh          # build the controller firmware and flash it over USB (asks for the port)
 ./monitor.sh        # serial console at 115200 baud - type `help`
 ```
+
+**Windows (PlatformIO CLI or VS Code):** `./flash.sh` and `./monitor.sh` require bash on
+macOS/Linux; on Windows run PlatformIO directly:
+
+```powershell
+pio run -t upload              # add --upload-port COMx if needed
+pio device monitor             # 115200 baud (add -p COMx if needed)
+```
+
+**DevKitC-1 USB ports:** Most ESP32-S3-DevKitC-1 boards have two USB-C ports (`USB` and `UART`).
+The firmware uses native `USB` (USB CDC, `ARDUINO_USB_CDC_ON_BOOT=1`) as the primary console and
+mirrors `UART0` at 115200 baud, so either port works for flashing and monitoring. Native `USB`
+briefly disconnects on every reset (`./monitor.sh` reconnects automatically; on Windows or with
+`pio device monitor`, the `UART` port avoids reset disconnects).
 
 1. **First boot.** With no Wi-Fi stored, the controller opens a hotspot named `SmartBrew-XXXX`.
    Join it from a phone; the setup page opens by itself (or go to `http://192.168.4.1/wifi`).
    Enter your 2.4 GHz network.
 2. **Open the dashboard** at `http://smartbrew.local`, or at the IP address the console prints.
-3. **Before the first shot**, set the pump model, sensor range, mains frequency and ADC source in
-   Settings → Hardware, and run through the bench checks in [`docs/Testing.md`](docs/Testing.md).
+3. **Bench test before wiring into the machine.** Complete Stages 1–4 of
+   [`docs/Testing.md`](docs/Testing.md) on the bare controller board (no mains connected) before
+   installing the controller in your espresso machine.
+4. **Before the first shot**, set the pump model, sensor range, mains frequency and ADC source in
+   Settings → Hardware, and verify the hardware checks in [`docs/Hardware.md`](docs/Hardware.md)
+   and [`docs/Testing.md`](docs/Testing.md).
 
 > A normal firmware flash keeps the brew ledger, the profiles and the settings. `pio run -t uploadfs`
 > and a full chip erase do not. See [`docs/Operation.md`](docs/Operation.md) before using them.
@@ -159,10 +198,12 @@ console commands, logs and troubleshooting, are all in [`docs/Operation.md`](doc
 
 Sub-projects have their own READMEs:
 [`display-waveshare-3.5/`](display-waveshare-3.5/README.md),
+[`display-waveshare-2.0/`](display-waveshare-2.0/README.md),
 [`display-waveshare-1.46/`](display-waveshare-1.46/README.md),
 [`companion-c3-scale/`](companion-c3-scale/README.md),
 [`simulator-esp32s3/`](simulator-esp32s3/README.md),
-[`android-app/`](android-app/README.md).
+[`android-app/`](android-app/README.md),
+[`3D print/`](3D%20print/README.md).
 
 ## Repository layout
 
@@ -176,10 +217,12 @@ src/                     controller firmware
   network/               Wi-Fi, web server and API, UART bridge, OTA
 data/index.html          web dashboard (compiled into the firmware at build time)
 display-waveshare-3.5/   Waveshare 3.5" touch display firmware (LVGL)
+display-waveshare-2.0/   Waveshare 2.0" landscape touch display firmware (LVGL)
 display-waveshare-1.46/  Waveshare 1.46" round touch display firmware (LVGL, simplified UI)
 companion-c3-scale/      ESP32-C3 + HX711 Bluetooth scale
 simulator-esp32s3/       hardware-in-the-loop simulator and host regression tests
 android-app/             Android companion app (wraps the web dashboard)
+3D print/                3D-printed DIY-build enclosure and display stand files (.3mf, CC BY-SA 4.0)
 tools/                   serial monitor, web asset generator, flash and telemetry tools
 docs/                    documentation (see above)
 LICENSES/                full texts of third-party licenses
@@ -193,22 +236,39 @@ hardware unsafe privately, as described in [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-This project is licensed under the **Creative Commons Attribution-NonCommercial-ShareAlike 4.0
-International License (CC BY-NC-SA 4.0)**. See [`LICENSE`](LICENSE) for the full text.
+This repository uses different licenses for software, documentation/3D-printable models, and
+third-party components:
 
-- **Personal use:** you may view, build, modify and use this controller for your own
-  non-commercial purposes.
-- **Non-commercial:** manufacturing or selling boards, kits or assembled devices, or other
-  commercial use, requires prior written permission from the copyright holder.
-- **ShareAlike:** if you distribute a modified version, distribute it under the same license.
-- **Commercial enquiries:** contact the repository owner.
+| Scope / paths | License | License text / details |
+|---|---|---|
+| **Software, firmware, tools & scripts** (`src/`, `include/`, `data/`, `display-waveshare-*/`, `companion-c3-scale/`, `simulator-esp32s3/`, `android-app/`, `tools/`, `*.sh`, and CAD generator scripts under `*/hardware/{mount,enclosure}/*.py`) | **GPL-3.0-or-later** (GNU General Public License v3.0 or later) | [`LICENSE`](LICENSE) |
+| **Documentation** (`docs/`, root documentation such as `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY.md`, `TRADEMARKS.md`, and sub-project `README.md` files) | **CC BY-SA 4.0** (Creative Commons Attribution-ShareAlike 4.0 International) | [`docs/LICENSE`](docs/LICENSE) |
+| **3D-printable enclosures & mounts** (`3D print/` — DIY perfboard/DevKit build enclosures only, not the compact custom PCB — and printable mount/enclosure models and renders under `display-waveshare-*/hardware/mount/output/` and `companion-c3-scale/hardware/enclosure/output/`) | **CC BY-SA 4.0** (Creative Commons Attribution-ShareAlike 4.0 International) | [`3D print/LICENSE`](3D%20print/LICENSE) |
+| **Compact PCB hardware design** *(not in this repository)* | **Proprietary / All rights reserved** (no license grant) | Design files are not in this repository; buying a physical board grants use of that board only. |
+| **Third-party components** (vendored libraries, fonts, build-time dependencies) | Each component's own license | [`THIRD_PARTY.md`](THIRD_PARTY.md), component folders, and [`LICENSES/`](LICENSES/) |
+| **SmartBrew & SmartLife3D names and logos** | Reserved trademarks (no grant under copyright licenses) | [`TRADEMARKS.md`](TRADEMARKS.md) |
 
-Third-party components keep their own licenses. They are listed in
-[`THIRD_PARTY.md`](THIRD_PARTY.md), and their full texts are in their folders or in
-[`LICENSES/`](LICENSES/).
+- **Software license version:** project-authored software and firmware are licensed under
+  **GPL-3.0-or-later**; the root [`LICENSE`](LICENSE) file contains the verbatim GNU GPLv3 text.
+- **Compact PCB:** the compact PCB hardware design files are proprietary and are **not** stored in
+  this repository. Nothing in this repository grants any license to the PCB design; purchasing a
+  physical board grants use of that physical board only.
+- **No trademark grant:** the open-source licenses above grant copyright and related rights only;
+  **SmartBrew** and **SmartLife3D** names and logos are reserved. See
+  [`TRADEMARKS.md`](TRADEMARKS.md).
+- **Third-party components** keep their own licenses. They are listed in
+  [`THIRD_PARTY.md`](THIRD_PARTY.md). License texts not shipped inside a vendored component's own
+  folder, along with shared third-party texts (`Apache-2.0`, `LGPL-2.1`, `LGPL-3.0`, `OFL-1.1`),
+  are in [`LICENSES/`](LICENSES/); build-time dependencies downloaded by PlatformIO and Gradle also
+  include their own per-project `LICENSE`/notice files in their packages.
 
 ### Trademarks
 
-Product and company names in this repository (scale, pump, display, board and espresso-machine
-brands) are trademarks of their respective owners. They are used only to state compatibility. This
-project is independent and is not affiliated with, endorsed by or sponsored by any of them.
+**SmartBrew** and **SmartLife3D** names and logos are reserved; see [`TRADEMARKS.md`](TRADEMARKS.md)
+for permitted truthful attribution/compatibility references and rules prohibiting use of the
+reserved marks as branding for third-party forks, hardware, or commercial kits.
+
+Other product and company names in this repository (scale, pump, display, board and
+espresso-machine brands) are trademarks of their respective owners. They are used only to state
+compatibility. This project is independent and is not affiliated with, endorsed by or sponsored by
+any of them.

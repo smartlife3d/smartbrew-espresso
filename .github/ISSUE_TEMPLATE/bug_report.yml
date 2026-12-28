@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a bug in the SmartBrew firmware, dashboard, displays, or tools
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Safety or security issue?** If this bug could energise the pump unexpectedly, bypass a
+        > safety cut-off, or otherwise make mains/pressurised hardware unsafe, **do not open a
+        > public issue**. Report it privately via the repository **Security** tab as described in
+        > [`SECURITY.md`](https://github.com/smartlife3d/smartbrew-espresso/blob/main/SECURITY.md).
+
+  - type: input
+    id: firmware_version
+    attributes:
+      label: Firmware version and build
+      description: Output of `status` on the serial console (or from Settings → Advanced → Live System Data)
+      placeholder: "e.g. 1.5.1-beta.11 (esp32s3)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and espresso machine
+      description: Controller board (e.g. ESP32-S3-DevKitC-1 N8R8/N16R8), ADC, pump model, espresso machine, and scale/display if relevant
+      placeholder: "e.g. ESP32-S3-DevKitC-1 N8R8, ADS1115, Ulka EX5, Gemilai 3007L, Bookoo Themis"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Main controller firmware
+        - Web dashboard
+        - Waveshare 3.5" display
+        - Waveshare 2.0" display
+        - Waveshare 1.46" display
+        - Companion ESP32-C3 scale
+        - Android app
+        - HIL simulator
+        - Tools / scripts / docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, what you expected to happen, and steps to reproduce.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste serial console output (`./monitor.sh`) or dashboard logs (Settings → Logs).
+      render: text
