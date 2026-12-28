@@ -2,13 +2,14 @@
 
 The controller inside the machine runs every shot on its own. The screens only show what it is
 doing and send it commands, so closing a browser or losing Wi-Fi in the middle of a shot does not
-stop or change the shot. Three screens are available:
+stop or change the shot. Five screens are available:
 
 | Screen | What it is | Where it comes from |
 |---|---|---|
 | Web dashboard | A single page served by the controller, for any phone, tablet or computer browser | Built into the firmware |
 | Android app | The same dashboard in a full-screen app, made for the Amazon Echo Show 5 | [`../android-app/README.md`](../android-app/README.md) |
-| Waveshare display | A 3.5" touch screen with its own firmware and layout | [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md) |
+| Waveshare 3.5" display | A 3.5" touch screen with its own firmware and full chart layout | [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md) |
+| Waveshare 2.0" landscape display | A minimalist 320 × 240 landscape touch screen (1-tap Start/Stop, hold for wheel-picker menu) | [`../display-waveshare-2.0/README.md`](../display-waveshare-2.0/README.md) |
 | Waveshare 1.46" round display | A simplified 1.46" circular touch screen (profile picker, weight, key metrics, Start/Stop) | [`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md) |
 
 Building and flashing these is covered in [Operation.md](Operation.md). How the controller makes
@@ -211,7 +212,9 @@ or `.local` name, and **↻ Scan for Controllers**. The default target is `smart
 
 Installation on an Echo Show 5 is described in [`../android-app/README.md`](../android-app/README.md).
 
-## The Waveshare display
+## The Waveshare displays
+
+### 3.5" touch display (`display-waveshare-3.5/`)
 
 The 3.5" display has the same layout, drawn for a 480 × 320 screen:
 
@@ -235,9 +238,30 @@ hotspot `SmartBrew-Display-XXXX`; join it and open `http://192.168.4.1/wifi`.
 The ledger button lists the controller's stored shots (no curves). See
 [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md) for details.
 
+### 2.0" landscape touch display (`display-waveshare-2.0/`)
+
+The 2.0" display (`320 × 240` landscape, mDNS `smartbrew-display-20.local`) uses a minimalist
+no-swipe UI:
+
+- **Main brew screen:** in idle (emerald), shows the active profile, target/last weight, and
+  connection indicators; a quick tap (`< 300 ms`) starts brewing, while holding for `0.65 s` opens
+  the menu. While brewing (crimson), shows profile, elapsed time, pressure, and weight/target; a
+  single tap anywhere stops the shot.
+- **Wheel-picker menu:** **Profile** (switch profile), **Flush** (`5.0 s` rinse with 1-tap stop),
+  **Tare** (live weight + 1-tap tare), and **System** (**Find Controller** picker, **Wi-Fi Setup**
+  portal `SmartBrew-Display-XXXX` / two-tap reset, **Brightness** `40–100%`, **Rotation** USB Left
+  or USB Right saved in NVS, and **Simulation** toggle).
+
+See [`../display-waveshare-2.0/README.md`](../display-waveshare-2.0/README.md) for details.
+
+### 1.46" round touch display (`display-waveshare-1.46/`)
+
+The 1.46" circular display uses a matching simplified tap-to-brew and wheel-picker workflow sized
+for a round screen. See [`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md).
+
 ## Screen saver
 
-The Android app and the Waveshare display switch to a screen saver after **10 minutes without a
+The Android app and the Waveshare displays switch to a screen saver after **10 minutes without a
 touch**: an espresso cup drifting slowly across the screen. One touch brings back the previous
 screen exactly as it was, including an open dialog. The touch that wakes the screen is not passed
 on to the button underneath.

@@ -13,7 +13,9 @@ and which rules keep the parts compatible.
 | Folder | What it is | Build |
 |---|---|---|
 | `/` (`src/`, `include/`, `data/`) | ESP32-S3 controller firmware and web dashboard | `pio run` (`-e esp32s3`, `-e esp32s3-bench`) |
-| `display-waveshare-3.5/` | Waveshare touch display (LVGL) | `cd display-waveshare-3.5 && pio run` |
+| `display-waveshare-3.5/` | Waveshare 3.5" touch display (LVGL) | `cd display-waveshare-3.5 && pio run` |
+| `display-waveshare-2.0/` | Waveshare 2.0" landscape touch display (LVGL) | `cd display-waveshare-2.0 && pio run` |
+| `display-waveshare-1.46/` | Waveshare 1.46" round touch display (LVGL) | `cd display-waveshare-1.46 && pio run` |
 | `companion-c3-scale/` | ESP32-C3 + HX711 companion scale | `cd companion-c3-scale && pio run` |
 | `simulator-esp32s3/` | Hardware-in-the-loop simulator and host tests | `cd simulator-esp32s3 && pio run` |
 | `android-app/` | Android companion app (wraps the web dashboard) | `cd android-app && ./gradlew assembleDebug` |
@@ -27,10 +29,11 @@ app (`android-app/local.properties` → `sdk.dir`).
    `include/telemetry_wire.h` and `include/pump_physics.h` are shared by several programs.
 2. **Run the host regression tests.** They need no hardware, only a C++17 compiler:
    ```bash
-   cd simulator-esp32s3 && ./test/host/run.sh
+   (cd simulator-esp32s3 && ./test/host/run.sh)
    ```
    If you change one of the header-only rules (`weight_settle.h`, `shot_tail.h`, `scale_flow.h`,
-   `flow_calibration.h`, `pump_physics.h`), add or update a test for it in `test/host/`.
+   `flow_calibration.h`, `pump_physics.h`), add or update a test for it in `simulator-esp32s3/test/host/`.
+   If you change `tools/brewmon.py`, also run `python3 tools/test_brewmon.py` (requires `pyserial`).
 3. **If you changed `data/index.html`**, re-sync the Android copy:
    ```bash
    ./android-app/sync_web_assets.sh
@@ -71,14 +74,34 @@ app (`android-app/local.properties` → `sdk.dir`).
 ## Third-party code
 
 Do not paste code from other projects. If you need a library, add it as a dependency
-(`lib_deps` or Gradle), or vendor it unchanged with its license file. Then add an entry to
-[`THIRD_PARTY.md`](THIRD_PARTY.md). Protocol facts (UUIDs, frame layouts, command bytes) are fine to
-implement; say where you learned them in the pull request.
+(`lib_deps` or Gradle), or vendor it unchanged with its license file, and confirm its license is
+compatible with **GPL-3.0-or-later**. Disclose the origin and license in your pull request and add
+an entry to [`THIRD_PARTY.md`](THIRD_PARTY.md). Protocol facts (UUIDs, frame layouts, command
+bytes) are fine to implement; say where you learned them in the pull request.
 
 ## License of contributions
 
-By submitting a contribution you agree that it is licensed under the project's license,
-[CC BY-NC-SA 4.0](LICENSE), and that you have the right to submit it under that license.
+No Contributor License Agreement (CLA) is required; this project uses an **inbound = outbound**
+contribution model:
+
+- Contributions to software, firmware, tools, and scripts (including CAD generator scripts under
+  `*/hardware/{mount,enclosure}/*.py`) are licensed under the **GNU General Public License v3.0 or
+  later (`GPL-3.0-or-later`)** ([`LICENSE`](LICENSE)).
+- Contributions to documentation (`docs/`, root documentation files such as `README.md` and
+  `CONTRIBUTING.md`, and sub-project `README.md` files) and to 3D-printable enclosure/mount models
+  and renders (`3D print/`, `display-waveshare-*/hardware/mount/output/`, and
+  `companion-c3-scale/hardware/enclosure/output/`) are licensed under **Creative Commons
+  Attribution-ShareAlike 4.0 International (`CC BY-SA 4.0`)**
+  ([`docs/LICENSE`](docs/LICENSE), [`3D print/LICENSE`](3D%20print/LICENSE)).
+- The compact integrated PCB hardware design is proprietary and is **not** in this repository (no
+  license to it is granted here); contributions to this repository cover only the open-source
+  software, documentation, and printable models listed above.
+
+By submitting a contribution (pull request, patch, or issue attachment), you confirm that you have
+the right and authority to license your contribution under the applicable license above, and that
+any included third-party material is disclosed as required in [Third-party code](#third-party-code).
+
+Participation in this project is governed by [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ## Reporting bugs and safety issues
 

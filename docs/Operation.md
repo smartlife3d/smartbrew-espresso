@@ -11,7 +11,7 @@ bench is described in [Testing.md](Testing.md). Wiring is in [Hardware.md](Hardw
 |---|---|---|
 | [PlatformIO Core](https://platformio.org/install/cli) (`pio` on `PATH`) | All ESP32 firmware | Fetches the pioarduino `espressif32` platform 55.03.313 (Arduino core 3.3.13, ESP-IDF 5.5.6) and the libraries itself |
 | Python 3 | The scripts in `tools/` | PlatformIO's own interpreter (`~/.platformio/penv/bin/python`) works and already has pyserial |
-| bash, macOS or Linux | `flash.sh`, `monitor.sh`, `tools/brewmon.py` | `brewmon.py` uses `termios`, so it does not run on native Windows |
+| bash, macOS or Linux | `flash.sh`, `monitor.sh`, `tools/brewmon.py` | `brewmon.py` uses `termios`, so it does not run on native Windows. On Windows, use PlatformIO CLI (`pio run -t upload`, `pio device monitor`) or the VS Code PlatformIO extension directly |
 | A data USB-C cable | Flashing | Charge-only cables enumerate nothing |
 | JDK 17 and the Android SDK | Android app only | The SDK path goes in `android-app/local.properties` (`sdk.dir=...`) |
 | A C++17 compiler | Host regression tests only | See [Testing.md](Testing.md) |
@@ -32,6 +32,20 @@ the upper 8 MB unused.
 pio run                    # build only (env esp32s3)
 pio run -t upload          # build and flash with PlatformIO's own port choice
 ```
+
+On **Windows** (or without the helper scripts), use PlatformIO CLI or the VS Code PlatformIO
+extension:
+
+```powershell
+pio run -t upload                  # add --upload-port COMx if needed
+pio device monitor                 # 115200 baud (add -p COMx if needed)
+```
+
+**DevKitC-1 USB ports (`USB` vs `UART`).** Most ESP32-S3-DevKitC-1 boards have two USB-C ports.
+In `platformio.ini`, native `USB` (USB CDC, `ARDUINO_USB_CDC_ON_BOOT=1`) is the primary console and
+`UART0` is mirrored at 115200 baud, so either port works for flashing and monitoring. Native `USB`
+briefly disappears on every reset (`./monitor.sh` reconnects automatically; on Windows or with
+`pio device monitor`, plugging into the `UART` port avoids reset disconnects).
 
 `flash.sh` and `monitor.sh` share `scripts/portlib.sh`. It ranks serial ports by USB VID:PID
 (Espressif native USB, CP210x, CH340/CH9102, FTDI, PL2303), skips system ports such as Bluetooth,
@@ -86,6 +100,7 @@ pump with the pressure loop bypassed.
 | Program | Build | Flash |
 |---|---|---|
 | Waveshare 3.5" display | `pio run -d display-waveshare-3.5` | `./display-waveshare-3.5/flash.sh` (asks for the port; `--list`, `-p <port\|n>`, `--no-monitor`) |
+| Waveshare 2.0" landscape display | `pio run -d display-waveshare-2.0` | `./display-waveshare-2.0/flash.sh` (asks for the port; `--list`, `-p <port\|n>`, `--build-only`, `--no-monitor`) |
 | Waveshare 1.46" round display | `pio run -d display-waveshare-1.46` | `./display-waveshare-1.46/flash.sh` (asks for the port; `--list`, `-p <port\|n>`, `--no-monitor`) |
 | HIL simulator | `cd simulator-esp32s3 && pio run` | `cd simulator-esp32s3 && ./flash.sh` (always asks for the port; `-p`, `--build-only`, `--no-monitor`) |
 | Companion scale (ESP32-C3) | `pio run -d companion-c3-scale` | `pio run -d companion-c3-scale -t upload --upload-port <port>` |
@@ -96,6 +111,7 @@ identical to the computer. `./upload_echo5.sh` (also `android-app/upload.sh`) co
 `data/index.html` into the app, builds the debug APK, installs it over ADB and starts it; options
 `-s <serial|ip:port>`, `-c` (clean), `--no-sync`, `--no-launch`, `-l` (follow logcat). Details:
 [`../android-app/README.md`](../android-app/README.md), [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md),
+[`../display-waveshare-2.0/README.md`](../display-waveshare-2.0/README.md),
 [`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md),
 [`../simulator-esp32s3/README.md`](../simulator-esp32s3/README.md), [`../companion-c3-scale/README.md`](../companion-c3-scale/README.md).
 

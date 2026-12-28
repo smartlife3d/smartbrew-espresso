@@ -1,7 +1,7 @@
 # Hardware Guide
 
 This guide covers the parts, wiring, soldering and first power-up of the ESP32-S3 controller, plus
-the supported pumps, pressure sensors, scales and the companion display. For the firmware design
+the supported pumps, pressure sensors, scales and companion displays. For the firmware design
 see [Architecture.md](Architecture.md); for day-to-day use see [Operation.md](Operation.md).
 
 The controller leaves the machine's own control board in charge of the boilers, solenoid and
@@ -27,12 +27,13 @@ mistake can cause electric shock, fire or scalding.
 - **Mains and low-voltage wiring stay apart.** Route the 3.3/5 V wires away from mains wires and
   terminals, tie them down, and never let a low-voltage wire rest on a mains screw terminal.
 - **The RobotDyn board has exposed mains copper.** Mount it in an insulated enclosure, away from
-  the boiler and group head. Use high-temperature (silicone or PTFE) wire and insulated crimp
-  terminals for all mains connections. Leave the machine's protective earth connected to the
-  chassis.
-- **Fuse.** The machine's own fuse usually protects far more than the pump draws. Consider a
-  small slow-blow fuse in the live feed to the dimmer (for example 1 A at 230 V, 2 A at 110–120 V;
-  a 48–61 W pump draws well under 1 A).
+  the boiler and group head. Prototype enclosure models are in [`3D print/`](../3D%20print/README.md)
+  (note that 3D-printed parts are not certified mains electrical enclosures). Use high-temperature
+  (silicone or PTFE) wire and insulated crimp terminals for all mains connections. Leave the
+  machine's protective earth connected to the chassis.
+- **Fuse (`F1`, optional / recommended).** The machine's own fuse usually protects far more than
+  the pump draws. Fitting an optional inline slow-blow fuse (`F1`) in the live feed to the dimmer
+  is recommended (for example 1 A at 230 V, 2 A at 110–120 V; a 48–61 W pump draws well under 1 A).
 - **RC snubber across the pump.** Fit 39 Ω (1 W, flameproof) in series with 10 nF (X2-rated
   film capacitor, 275 VAC or higher) across the pump terminals on the dimmer `LOAD` side. It damps
   the inductive kick of the pump's solenoid coil when the TRIAC turns off.
@@ -64,15 +65,17 @@ mistake can cause electric shock, fire or scalding.
 | U3 | `TLP222A` PhotoMOS relay (DIP-4) | `AQY212EH` (same pinout), `PC817` | See the opto notes in §1. |
 | MOD1 | RobotDyn AC Light Dimmer, 1 channel, with zero-cross | Own board: MOC3021 + BTA16-600B + zero-cross opto | Logic `VCC` from 3.3 V. |
 | S1 | Pressure transducer, 5 V supply, 0.5–4.5 V output, 1.2 MPa (12 bar) or 1.6 MPa (16 bar) | — | Set `sensor_mpa` to match (§7). 1/8" thread to suit the tee. |
-| T1 | Brass tee, 1/8" NPT or BSP to match machine tubing and sensor | — | Fitted in the high-pressure line after the pump. |
-| PSU | Isolated 5 V supply, at least 1 A (5 W) | USB-C 5 V / 2 A charger | Feeds the DevKit `5V` pin and the transducer. |
+| T1 | Brass tee, 1/8" NPT or BSP to match machine tubing and sensor | — | Fitted in the high-pressure line after the pump; seal with thread sealant suited to potable water and hot pressurised lines (§6.3). |
+| PSU | Isolated 5 V supply, at least 1 A (5 W), e.g. `HLK-5M05` module | USB-C 5 V / 2 A charger | Feeds the DevKit `5V` pin and the transducer (§1). |
+| F1 | Inline slow-blow fuse and fuse holder (optional, recommended; e.g. 1 A at 230 V, 2 A at 110–120 V) | — | Optional but recommended in the live feed to RobotDyn `AC-IN` (§1); not yet depicted in the §3 wiring diagrams. |
 | R1 | 10 kΩ, 1/4 W, 1 % metal film (0.1 % if you can) | — | Divider top. |
 | R2 | 20 kΩ, 1/4 W, 1 % metal film (0.1 % if you can) | — | Divider bottom. Use the same tolerance as R1. |
 | R3 | 330 Ω, 1/4 W | — | Opto LED series resistor. |
 | C1 | 100 nF, 50 V X7R ceramic (optional) | — | Across R2: low-pass filter, about 238 Hz. |
 | R4 | 10 kΩ (optional) | — | GPIO 5 to GND: holds the gate off during reset before firmware runs. |
 | SN1 | 39 Ω 1 W flameproof + 10 nF X2 film | — | Pump snubber (§1). |
-| — | Perfboard or terminal block / lever nuts, heat-shrink, silicone wire | — | For the power rails. |
+| — | Perfboard or terminal block / lever nuts, heat-shrink, high-temperature silicone or PTFE wire, insulated crimp terminals | — | For the power rails and mains connections (§1). |
+| — | Insulated enclosures for controller and dimmer/PSU | — | Prototype 3D-printable cases are in [`3D print/`](../3D%20print/README.md) (see mains safety caution there). |
 
 You need no extra pull-up or pull-down resistors in the standard build. ADS1115 breakouts carry
 I²C pull-ups (add 4.7 kΩ from SDA and SCL to 3V3 only if yours has none). The RobotDyn board pulls
@@ -96,9 +99,12 @@ Each wire is colour coded and carries a numbered tag. The numbers are the rows o
 checklist in §10, and the wire list at the bottom of the drawing repeats them. `J1-n` / `J3-n` is
 the DevKitC-1 header pin: J1 is the left row and J3 the right row, both counted from the end away
 from the USB ports. A filled diamond marks wires joined at a rail; a wire that crosses a rail
-without one is not connected to it. Everything inside the hatched area carries mains. The drawing
-is generated by `tools/gen_wiring_svg.py`; edit that script and re-run it rather than editing the
-SVG by hand.
+without one is not connected to it. Everything inside the hatched area carries mains. The drawing is generated by `tools/gen_wiring_svg.py`; edit that script and re-run it rather than
+editing the SVG by hand.
+
+> **Note (`F1` not yet depicted in `wiring-diy.svg`):** The optional/recommended inline slow-blow
+> fuse `F1` (§1, §2) is not yet shown in `images/wiring-diy.svg`. If fitted, wire `F1` in series
+> with the switched live feed going into RobotDyn `AC-IN` (wire 21).
 
 The same connections as text:
 
@@ -122,6 +128,10 @@ The same connections as text:
  Onboard status LED (WS2812) <-------------------------------------- GPIO 48 PIN_RGB_LED
  Scale: Bluetooth LE        Displays / web app: Wi-Fi
 ```
+
+> **Note (`F1` not depicted in the text diagram):** As with `images/wiring-diy.svg`, the
+> optional/recommended inline fuse `F1` (§1, §2) is not shown in the ASCII diagram above; if fitted,
+> place it in series with the live wire of `Pump feed L/N` feeding `RobotDyn AC-IN` (wire 21).
 
 ## 4. GPIO map
 
@@ -206,7 +216,8 @@ terminals (`AC-IN`, `LOAD`) carry mains.
 | `AC-IN` (2 terminals) | The two wires that fed the pump (switched live and neutral from the machine) |
 | `LOAD` (2 terminals) | The pump terminals, with the snubber across them |
 
-With the machine unplugged, remove the two wires from the pump, connect them to `AC-IN`, and run
+With the machine unplugged, remove the two wires from the pump, connect them to `AC-IN` (optionally,
+and recommended, via inline slow-blow fuse `F1` in the live feed — see §1), and run
 new high-temperature wires from `LOAD` to the pump. `AC-IN` must see the **switched** pump feed: the
 zero-cross pulses are how the controller knows the machine is driving the pump. If AC is present
 for more than 120 s in idle (`topologyTimeoutSec`), the controller assumes a permanent live and
@@ -332,11 +343,15 @@ against vibration. Power it through a 3.3 V regulator from a battery that can su
 peaks; a CR2032 alone sags under radio load. Full wiring, calibration and OTA:
 [../companion-c3-scale/README.md](../companion-c3-scale/README.md).
 
-## 9. Companion display
+## 9. Companion displays
 
-`display-waveshare-3.5/` is firmware for the **Waveshare ESP32-S3-Touch-LCD-3.5B**. It talks to the
-controller over Wi-Fi (WebSocket and REST, found by mDNS), so it needs no wires to the machine;
-only USB-C power.
+The dedicated display firmwares talk to the controller over Wi-Fi (WebSocket and REST, found by
+mDNS), so they need no wires to the machine — only USB-C power. A UART display can use GPIO 17/18
+instead (§4).
+
+### 9.1 Waveshare 3.5" touch display (`display-waveshare-3.5/`)
+
+Firmware for the **Waveshare ESP32-S3-Touch-LCD-3.5B**:
 
 | Item | Value (`display-waveshare-3.5/include/pin_config.h`) |
 |---|---|
@@ -347,8 +362,19 @@ only USB-C power.
 | I²C bus (400 kHz) | SDA 8, SCL 7: touch 0x3B, TCA9554 expander 0x20 (pin 1 = LCD reset), AXP2101 PMIC 0x34 |
 
 These pins belong to the display board and are unrelated to the controller's GPIO map. Build and
-setup: [../display-waveshare-3.5/README.md](../display-waveshare-3.5/README.md). A UART display can
-use GPIO 17/18 instead (§4).
+setup: [`../display-waveshare-3.5/README.md`](../display-waveshare-3.5/README.md).
+
+### 9.2 Waveshare 2.0" landscape touch display (`display-waveshare-2.0/`)
+
+Firmware for the **Waveshare ESP32-S3-Touch-LCD-2** (SKU `29667`, ESP32-S3R8, 16 MB flash, 8 MB
+octal PSRAM): 2.0" IPS LCD (`ST7789T3`, 4-wire SPI, 320 × 240 landscape) with capacitive touch
+(`CST816D` over I²C at `0x15`). Build, pinout, and 3D-printed mount:
+[`../display-waveshare-2.0/README.md`](../display-waveshare-2.0/README.md).
+
+### 9.3 Waveshare 1.46" round touch display (`display-waveshare-1.46/`)
+
+Firmware for the **Waveshare ESP32-S3-Touch-LCD-1.46** circular touch display. Build, pinout, and
+mount: [`../display-waveshare-1.46/README.md`](../display-waveshare-1.46/README.md).
 
 ## 10. Soldering checklist
 
@@ -377,7 +403,7 @@ where they leave the enclosure, and keep the machine unplugged throughout.
 | 18 | RobotDyn `GND` | — | GND rail |
 | 19 | RobotDyn `ZC` | — | GPIO 4 |
 | 20 | RobotDyn `PSM` | (R4 10 kΩ to GND) | GPIO 5 |
-| 21 | Machine pump feed (live, neutral) | mains wire | RobotDyn `AC-IN` |
+| 21 | Machine pump feed (live, neutral) | mains wire (optional/recommended inline fuse F1 in live, §1) | RobotDyn `AC-IN` |
 | 22 | RobotDyn `LOAD` | mains wire | Pump terminals |
 | 23 | Snubber 39 Ω + 10 nF | — | Across the pump terminals |
 
