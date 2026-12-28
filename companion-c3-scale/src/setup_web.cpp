@@ -19,6 +19,7 @@ static bool        s_active  = false;
 static char        s_ssid[40] = {0};
 static uint32_t    s_lastActivity = 0;
 static bool        s_updateOk = false;
+static bool        s_updateFailed = false;
 static char        s_updateMsg[64] = {0};
 
 // ---------------------------------------------------------------------------
@@ -266,23 +267,57 @@ static void handleUpload() {
     HTTPUpload& upload = s_server.upload();
     if (upload.status == UPLOAD_FILE_START) {
         Serial.printf("[setup] firmware upload: %s\n", upload.filename.c_str());
-        Update.begin(UPDATE_SIZE_UNKNOWN);
-        strncpy(s_updateMsg, "writing", sizeof(s_updateMsg) - 1);
         s_updateOk = false;
-    } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (Update.isRunning()) {
-            Update.write(upload.buf, upload.currentSize);
+        s_updateFailed = false;
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+            s_updateFailed = true;
+            snprintf(s_updateMsg, sizeof(s_updateMsg), "begin failed (error %d)", (int)Update.getError());
+            Serial.printf("[setup] firmware begin FAILED: %s\n", s_updateMsg);
         } else {
-            strncpy(s_updateMsg, "write aborted", sizeof(s_updateMsg) - 1);
+            strncpy(s_updateMsg, "writing", sizeof(s_updateMsg) - 1);
+            s_updateMsg[sizeof(s_updateMsg) - 1] = '\0';
         }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (s_updateFailed) return;
+        if (!Update.isRunning()) {
+            s_updateFailed = true;
+            strncpy(s_updateMsg, "write aborted (updater not running)", sizeof(s_updateMsg) - 1);
+            s_updateMsg[sizeof(s_updateMsg) - 1] = '\0';
+            return;
+        }
+        const size_t w = Update.write(upload.buf, upload.currentSize);
+        if (w != upload.currentSize) {
+            s_updateFailed = true;
+            snprintf(s_updateMsg, sizeof(s_updateMsg), "short write %u/%u (err %d)",
+                     (unsigned)w, (unsigned)upload.currentSize, (int)Update.getError());
+            Update.abort();
+            Serial.printf("[setup] firmware write FAILED: %s\n", s_updateMsg);
+        }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        s_updateOk = false;
+        if (!s_updateFailed) {
+            s_updateFailed = true;
+            strncpy(s_updateMsg, "upload aborted by client", sizeof(s_updateMsg) - 1);
+            s_updateMsg[sizeof(s_updateMsg) - 1] = '\0';
+        }
+        Update.abort();
+        Serial.printf("[setup] firmware upload ABORTED: %s\n", s_updateMsg);
     } else if (upload.status == UPLOAD_FILE_END) {
+        if (s_updateFailed) {
+            Update.abort();
+            Serial.printf("[setup] firmware FAILED: %s\n", s_updateMsg);
+            return;
+        }
         if (Update.end(true) && !Update.hasError()) {
             s_updateOk = true;
             strncpy(s_updateMsg, "OK - rebooting into the new image", sizeof(s_updateMsg) - 1);
+            s_updateMsg[sizeof(s_updateMsg) - 1] = '\0';
             Serial.println(F("[setup] firmware OK - rebooting"));
         } else {
+            s_updateFailed = true;
             snprintf(s_updateMsg, sizeof(s_updateMsg), "error %d (old image kept)",
                      (int)Update.getError());
+            Update.abort();
             Serial.printf("[setup] firmware FAILED: %s\n", s_updateMsg);
         }
     }

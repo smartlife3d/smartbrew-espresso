@@ -228,6 +228,7 @@ static void hx711Task(void* /*arg*/) {
     uint32_t seq            = 0;
     float    lastActGrams   = 0.0f;
     bool     haveActGrams   = false;
+    ScaleSample next        = stateRead();
 
     for (;;) {
         if (s_sleeping) {
@@ -258,10 +259,10 @@ static void hx711Task(void* /*arg*/) {
         }
 
         if (!readOk) {
-            s_state.hx711Present = everPresent && s_sensor.present();
-            s_state.hx711Waiting = !everPresent;
-            s_state.outlierRejected = true;
-            statePublish(s_state);
+            next.hx711Present = everPresent && s_sensor.present();
+            next.hx711Waiting = !everPresent;
+            next.outlierRejected = true;
+            statePublish(next);
             if (everPresent && !s_sensor.present()) {
                 resetWindows();     // re-arm the gate once the cell recovers
             }
@@ -273,14 +274,14 @@ static void hx711Task(void* /*arg*/) {
 
         // 1) Kalman-filter the RAW COUNTS, then convert to grams.
         const float filtered = s_sensor.filter(raw);
-        s_state.rawCounts    = raw;
-        s_state.hx711Present = true;
-        s_state.hx711Waiting = false;
-        s_state.overRange    = Hx711Sensor::isOverRange(raw);
+        next.rawCounts    = raw;
+        next.hx711Present = true;
+        next.hx711Waiting = false;
+        next.overRange    = Hx711Sensor::isOverRange(raw);
 
         float grams = s_sensor.toGrams(filtered - (float)tareCounts);
-        if (s_state.overRange) {
-            grams = s_state.grams;        // hold the last sane value
+        if (next.overRange) {
+            grams = next.grams;        // hold the last sane value
         } else if (tareValid) {
             if (zeroLocked) {
                 if (fabsf(grams) < SCALE_ZERO_EXIT_G) {
@@ -294,13 +295,13 @@ static void hx711Task(void* /*arg*/) {
             }
         }
 
-        s_state.tareCounts   = tareCounts;
-        s_state.tareValid    = tareValid;
-        s_state.autoTared    = autoTared;
-        s_state.batteryMv    = batteryMv();
-        s_state.batteryPct   = batteryPercent();
-        s_state.batteryValid = batteryValid();
-        s_state.seq          = seq++;
+        next.tareCounts   = tareCounts;
+        next.tareValid    = tareValid;
+        next.autoTared    = autoTared;
+        next.batteryMv    = batteryMv();
+        next.batteryPct   = batteryPercent();
+        next.batteryValid = batteryValid();
+        next.seq          = seq++;
 
         // 2) Stability gate: hold updates while a reading is a vibration spike.
         const bool haveMedian = (s_medianFilled >= 3);
@@ -309,16 +310,16 @@ static void hx711Task(void* /*arg*/) {
 
         if (isOutlier && s_rejectStreak < GATE_MAX_REJECTS) {
             s_rejectStreak++;
-            s_state.outlierRejected = true;   // grams keeps its previous value
-            statePublish(s_state);
+            next.outlierRejected = true;   // grams keeps its previous value
+            statePublish(next);
             vTaskDelay(pdMS_TO_TICKS(1));
             continue;
         }
 
         s_rejectStreak = 0;
-        s_state.outlierRejected = false;
-        s_state.rawGrams = grams;
-        s_state.grams     = grams;
+        next.outlierRejected = false;
+        next.rawGrams = grams;
+        next.grams    = grams;
         medianPush(grams);
         settlePush(grams);
 
@@ -338,15 +339,15 @@ static void hx711Task(void* /*arg*/) {
             autoTared  = true;
             zeroLocked = true;
             resetWindows();
-            s_state.tareCounts = tareCounts;
-            s_state.tareValid  = true;
-            s_state.autoTared  = true;
-            s_state.grams      = 0.0f;
-            s_state.rawGrams   = 0.0f;
+            next.tareCounts = tareCounts;
+            next.tareValid  = true;
+            next.autoTared  = true;
+            next.grams      = 0.0f;
+            next.rawGrams   = 0.0f;
             Serial.printf("[tare] auto at %ld counts\n", (long)tareCounts);
         }
 
-        statePublish(s_state);
+        statePublish(next);
 
         // readRaw() blocks via vTaskDelay(1) while waiting for DOUT; delay 1 tick
         // between samples so lower-priority tasks cannot starve if DOUT stays LOW.

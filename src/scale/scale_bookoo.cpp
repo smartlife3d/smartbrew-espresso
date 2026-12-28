@@ -61,16 +61,26 @@ bool BookooDriver::decode(const uint8_t* d, size_t len, ScaleReading& out) {
     if (d[0] == PRODUCT) {
         if (len < FRAME_LEN || d[1] != TYPE_WEIGHT) return false;   // event, powder weight, ...
         if (xorOf(d, FRAME_LEN - 1) != d[FRAME_LEN - 1]) return false;
-        const float g = (float)scale_util::be24(d + 7) / 100.0f;
+        // Byte [5] is unit: 0x01 = grams, 0x02 = ounces. Convert oz -> g so weight cutoffs stay accurate.
+        float unitScale = 1.0f;
+        if (d[5] == 0x01) {
+            unitScale = 1.0f;
+        } else if (d[5] == 0x02) {
+            unitScale = 28.349523f;
+        } else {
+            return false;
+        }
+        const float g = ((float)scale_util::be24(d + 7) / 100.0f) * unitScale;
         out.grams = (d[6] == 0x2D) ? -g : g;
-        const float flow = (float)scale_util::be16(d + 11) / 100.0f;
+        const float flow = ((float)scale_util::be16(d + 11) / 100.0f) * unitScale;
         out.flowGs = (d[10] == 0x2D) ? -flow : flow;
         out.batteryPct = (d[13] <= 100) ? (int8_t)d[13] : (int8_t)-1;
         out.stable = true;
         return true;
     }
 
-    // Companion scale variant: explicit '+'/'-' sign byte, no checksum, no battery.
+    // Companion scale variant: header 0x02, explicit '+'/'-' sign byte, no checksum, no battery.
+    if (d[0] != 0x02) return false;
     const uint8_t sign = d[6];
     if (sign != 0x2B && sign != 0x2D) return false;
     const float g = (float)scale_util::be24(d + 7) / 100.0f;

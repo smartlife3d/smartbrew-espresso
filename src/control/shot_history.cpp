@@ -25,11 +25,115 @@ struct ScopedFsLock {
         if (m) xSemaphoreGive(m);
     }
 };
+
+float safeFloat(float v) {
+    return isfinite(v) ? v : 0.0f;
+}
+
+// Escape a string for safe interpolation inside a JSON double-quoted literal.
+void jsonEscape(const char* src, char* dst, size_t dstLen) {
+    if (!dst || dstLen == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t o = 0;
+    for (size_t i = 0; src[i] != '\0' && o + 1 < dstLen; ++i) {
+        const unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (o + 2 >= dstLen) break;
+            dst[o++] = '\\';
+            dst[o++] = (char)c;
+        } else if (c == '\n') {
+            if (o + 2 >= dstLen) break;
+            dst[o++] = '\\'; dst[o++] = 'n';
+        } else if (c == '\r') {
+            if (o + 2 >= dstLen) break;
+            dst[o++] = '\\'; dst[o++] = 'r';
+        } else if (c == '\t') {
+            if (o + 2 >= dstLen) break;
+            dst[o++] = '\\'; dst[o++] = 't';
+        } else if (c < 0x20) {
+            continue;  // strip other control characters
+        } else {
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+void readSlotMeta(int slot, uint32_t& outSeq, uint64_t& outEpochMs) {
+    outSeq = 0;
+    outEpochMs = 0;
+    char p[48];
+    snprintf(p, sizeof(p), "%s/%d.json", HISTORY_DIR, slot);
+    File f = LittleFS.open(p, "r");
+    if (!f) return;
+    char buf[384];
+    const size_t n = f.readBytes(buf, sizeof(buf) - 1);
+    f.close();
+    buf[n] = '\0';
+    if (const char* seqKey = strstr(buf, "\"seq\":")) {
+        outSeq = (uint32_t)strtoul(seqKey + 6, nullptr, 10);
+    }
+    if (const char* epKey = strstr(buf, "\"epochMs\":")) {
+        outEpochMs = strtoull(epKey + 10, nullptr, 10);
+    }
+}
+
+// Non-destructive atomic slot replacement: backs up the existing slot before moving the new file
+// into place so the previous record is restored if the replacement rename fails.
+bool replaceSlotFile(const char* tmpPath, const char* slotName, uint8_t slot) {
+    if (LittleFS.rename(tmpPath, slotName)) {
+        return true;
+    }
+    char bakPath[40];
+    snprintf(bakPath, sizeof(bakPath), "%s/bak_%u.json", HISTORY_DIR, (unsigned)slot);
+    if (LittleFS.exists(bakPath)) {
+        LittleFS.remove(bakPath);
+    }
+    const bool hadOld = LittleFS.exists(slotName);
+    const bool backedUp = hadOld && LittleFS.rename(slotName, bakPath);
+    if (hadOld && !backedUp) {
+        SB_LOGE("Failed to back up %s before rename - previous slot preserved", slotName);
+        LittleFS.remove(tmpPath);
+        return false;
+    }
+    if (LittleFS.rename(tmpPath, slotName)) {
+        if (backedUp) LittleFS.remove(bakPath);
+        return true;
+    }
+    // Restore previous record on failed rename so no history entry is lost.
+    if (backedUp && !LittleFS.rename(bakPath, slotName)) {
+        SB_LOGE("Failed to restore backup %s -> %s", bakPath, slotName);
+    }
+    LittleFS.remove(tmpPath);
+    SB_LOGE("Failed to rename %s to %s - previous slot preserved", tmpPath, slotName);
+    return false;
+}
 } // namespace
 
 void ShotHistory::scanSlots() {
     _presentSlots = 0;
-    int maxSlot = -1;
+    _nextSeq = 1;
+    if (!LittleFS.exists(HISTORY_DIR)) return;
+
+    // Recover any interrupted backup files (bak_<slot>.json) and remove leftover tmp files
+    // BEFORE opening the directory iterator so recovered slots are visible in the scan.
+    for (int i = 0; i < HISTORY_SLOTS; ++i) {
+        char bakPath[40], slotPath[40], tmpPath[40], tmpExtPath[40];
+        snprintf(bakPath, sizeof(bakPath), "%s/bak_%d.json", HISTORY_DIR, i);
+        snprintf(slotPath, sizeof(slotPath), "%s/%d.json", HISTORY_DIR, i);
+        snprintf(tmpPath, sizeof(tmpPath), "%s/tmp_%d.json", HISTORY_DIR, i);
+        snprintf(tmpExtPath, sizeof(tmpExtPath), "%s/tmp_ext_%d.json", HISTORY_DIR, i);
+        if (LittleFS.exists(bakPath)) {
+            if (!LittleFS.exists(slotPath)) {
+                LittleFS.rename(bakPath, slotPath);
+            } else {
+                LittleFS.remove(bakPath);
+            }
+        }
+        if (LittleFS.exists(tmpPath)) LittleFS.remove(tmpPath);
+        if (LittleFS.exists(tmpExtPath)) LittleFS.remove(tmpExtPath);
+    }
+
     File dir = LittleFS.open(HISTORY_DIR);
     if (!dir || !dir.isDirectory()) return;
 
@@ -41,10 +145,35 @@ void ShotHistory::scanSlots() {
         int slot = -1;
         if (sscanf(base, "%d.json", &slot) == 1 && slot >= 0 && slot < HISTORY_SLOTS) {
             _presentSlots |= (1 << slot);
-            if (slot > maxSlot) maxSlot = slot;
         }
         file = dir.openNextFile();
     }
+
+    uint32_t maxSeq = 0;
+    int oldestSlot = 0;
+    bool oldestHasSeq = true;
+    uint32_t oldestSeq = UINT32_MAX;
+    uint64_t oldestEpoch = UINT64_MAX;
+    for (int i = 0; i < HISTORY_SLOTS; ++i) {
+        if (!(_presentSlots & (1 << i))) continue;
+        uint32_t seq = 0;
+        uint64_t ep = 0;
+        readSlotMeta(i, seq, ep);
+        if (seq > maxSeq) maxSeq = seq;
+        const bool hasSeq = (seq != 0);
+        // Legacy unsequenced files (seq == 0) sort older than sequenced files; within sequenced
+        // files, persistent monotonic `seq` breaks all ties independent of wall-clock availability.
+        const bool isOlder = (!hasSeq && oldestHasSeq) ||
+                             (hasSeq == oldestHasSeq && hasSeq && seq < oldestSeq) ||
+                             (hasSeq == oldestHasSeq && !hasSeq && ep < oldestEpoch);
+        if (isOlder) {
+            oldestHasSeq = hasSeq;
+            oldestSeq    = seq;
+            oldestEpoch  = ep;
+            oldestSlot   = i;
+        }
+    }
+    _nextSeq = (maxSeq < UINT32_MAX) ? (maxSeq + 1U) : 1U;
 
     if (_presentSlots == 0) {
         _nextSlot = 0;
@@ -56,11 +185,7 @@ void ShotHistory::scanSlots() {
                 break;
             }
         }
-        if (nextEmpty >= 0) {
-            _nextSlot = (uint8_t)nextEmpty;
-        } else {
-            _nextSlot = (uint8_t)((maxSlot + 1) % HISTORY_SLOTS);
-        }
+        _nextSlot = (nextEmpty >= 0) ? (uint8_t)nextEmpty : (uint8_t)oldestSlot;
     }
 }
 
@@ -260,8 +385,8 @@ int ShotHistory::saveShot() {
     const uint64_t nowMs = wallTimeNow();
     char           slotName[32];
     snprintf(slotName, sizeof(slotName), "%s/%u.json", HISTORY_DIR, (unsigned)_nextSlot);
-    char           tmpPath[32];
-    snprintf(tmpPath, sizeof(tmpPath), "%s/tmp.json", HISTORY_DIR);
+    char           tmpPath[36];
+    snprintf(tmpPath, sizeof(tmpPath), "%s/tmp_%u.json", HISTORY_DIR, (unsigned)_nextSlot);
 
     File f = LittleFS.open(tmpPath, "w");
     if (!f) {
@@ -269,37 +394,60 @@ int ShotHistory::saveShot() {
         return -1;
     }
 
+    char escId[84];
+    char escName[SB_PROFILE_NAME_LEN * 2 + 4];
+    jsonEscape(profId, escId, sizeof(escId));
+    jsonEscape(profName, escName, sizeof(escName));
+
+    const uint32_t seqNum = _nextSeq ? _nextSeq : 1U;
     char head[512];
-    snprintf(head, sizeof(head),
-             "{\"slot\":%u,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
+    const int hn = snprintf(head, sizeof(head),
+             "{\"slot\":%u,\"seq\":%lu,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
              "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,\"s\":[",
-             _nextSlot, _nextSlot, (unsigned long long)nowMs,
-             profId, profName,
-             (unsigned long long)nowMs, (unsigned long)durMs, peak, writtenDose, writtenDose, count);
-    f.print(head);
+             _nextSlot, (unsigned long)seqNum, _nextSlot, (unsigned long long)nowMs,
+             escId, escName,
+             (unsigned long long)nowMs, (unsigned long)durMs,
+             safeFloat(peak), safeFloat(writtenDose), safeFloat(writtenDose), count);
+    bool writeOk = (hn > 0 && (size_t)hn < sizeof(head));
+    if (writeOk) {
+        writeOk = (f.write((const uint8_t*)head, (size_t)hn) == (size_t)hn);
+    }
 
     const ShotSample* src = _writeScratch;
     char row[96];
-    for (uint16_t i = 0; i < count; ++i) {
+    for (uint16_t i = 0; writeOk && i < count; ++i) {
         const ShotSample& s = src[i];
         const int n = snprintf(row, sizeof(row),
                                "%s[%lu,%.2f,%.2f,%.2f,%u,%.1f,%.2f,%u]",
-                               i ? "," : "", (unsigned long)s.tMs, s.pBar, s.pTarget, s.flowVirt,
-                               s.psmPct, s.weightG, s.flowWeight, s.phaseIdx);
-        f.write((const uint8_t*)row, n);
+                               i ? "," : "", (unsigned long)s.tMs,
+                               safeFloat(s.pBar), safeFloat(s.pTarget), safeFloat(s.flowVirt),
+                               s.psmPct, safeFloat(s.weightG), safeFloat(s.flowWeight), s.phaseIdx);
+        if (n < 0 || (size_t)n >= sizeof(row)) {
+            writeOk = false;
+            break;
+        }
+        if (f.write((const uint8_t*)row, (size_t)n) != (size_t)n) {
+            writeOk = false;
+            break;
+        }
     }
-    f.print("]}");
+    if (writeOk) {
+        writeOk = (f.write((const uint8_t*)"]}", 2) == 2);
+    }
     f.close();
 
-    if (!LittleFS.rename(tmpPath, slotName)) {
-        LittleFS.remove(slotName);
-        if (!LittleFS.rename(tmpPath, slotName)) {
-            SB_LOGE("Failed to rename %s to %s", tmpPath, slotName);
-            return -1;
-        }
+    if (!writeOk) {
+        LittleFS.remove(tmpPath);
+        SB_LOGE("Short or failed write to %s - previous slot preserved", tmpPath);
+        return -1;
+    }
+
+    if (!replaceSlotFile(tmpPath, slotName, _nextSlot)) {
+        return -1;
     }
 
     _presentSlots |= (1 << _nextSlot);
+    _nextSeq = (seqNum < UINT32_MAX) ? (seqNum + 1U) : 1U;
 
     SB_LOGI("Shot %u saved to %s (%u samples, %.1fs, peak %.2f bar, %.1f g)",
             _nextSlot, slotName, count, durMs / 1000.0f, peak, writtenDose);
@@ -317,8 +465,8 @@ int ShotHistory::saveExternalShot(const char* profileId, const char* profileName
     const uint8_t slot = _nextSlot;
     char slotName[32];
     snprintf(slotName, sizeof(slotName), "%s/%u.json", HISTORY_DIR, (unsigned)slot);
-    char tmpPath[32];
-    snprintf(tmpPath, sizeof(tmpPath), "%s/tmp_ext.json", HISTORY_DIR);
+    char tmpPath[36];
+    snprintf(tmpPath, sizeof(tmpPath), "%s/tmp_ext_%u.json", HISTORY_DIR, (unsigned)slot);
 
     File f = LittleFS.open(tmpPath, "w");
     if (!f) {
@@ -332,34 +480,45 @@ int ShotHistory::saveExternalShot(const char* profileId, const char* profileName
         setWallTime(epochMs);
     }
 
-    char head[384];
-    snprintf(head, sizeof(head),
-             "{\"slot\":%u,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
-             "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,\"s\":",
-             slot, slot, (unsigned long long)epochMs,
-             profileId ? profileId : "custom",
-             profileName ? profileName : "Custom",
-             (unsigned long long)epochMs, (unsigned long)durationMs,
-             peakBar, doseG, doseG, 0);
-    f.print(head);
+    char escId[84];
+    char escName[SB_PROFILE_NAME_LEN * 2 + 4];
+    jsonEscape(profileId ? profileId : "custom", escId, sizeof(escId));
+    jsonEscape(profileName ? profileName : "Custom", escName, sizeof(escName));
 
-    if (samplesJsonArray && samplesJsonArray[0] == '[') {
-        f.print(samplesJsonArray);
-    } else {
-        f.print("[]");
+    const uint32_t seqNum = _nextSeq ? _nextSeq : 1U;
+    char head[512];
+    const int hn = snprintf(head, sizeof(head),
+             "{\"slot\":%u,\"seq\":%lu,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
+             "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,\"s\":",
+             slot, (unsigned long)seqNum, slot, (unsigned long long)epochMs,
+             escId, escName,
+             (unsigned long long)epochMs, (unsigned long)durationMs,
+             safeFloat(peakBar), safeFloat(doseG), safeFloat(doseG), 0);
+    bool writeOk = (hn > 0 && (size_t)hn < sizeof(head));
+    if (writeOk) {
+        writeOk = (f.write((const uint8_t*)head, (size_t)hn) == (size_t)hn);
     }
-    f.print("}");
+
+    if (writeOk) {
+        const char* arr = (samplesJsonArray && samplesJsonArray[0] == '[') ? samplesJsonArray : "[]";
+        const size_t arrLen = strlen(arr);
+        writeOk = (f.write((const uint8_t*)arr, arrLen) == arrLen) &&
+                  (f.write((const uint8_t*)"}", 1) == 1);
+    }
     f.close();
 
-    if (!LittleFS.rename(tmpPath, slotName)) {
-        LittleFS.remove(slotName);
-        if (!LittleFS.rename(tmpPath, slotName)) {
-            SB_LOGE("Failed to rename %s to %s", tmpPath, slotName);
-            return -1;
-        }
+    if (!writeOk) {
+        LittleFS.remove(tmpPath);
+        SB_LOGE("Short or failed write to %s - previous slot preserved", tmpPath);
+        return -1;
+    }
+
+    if (!replaceSlotFile(tmpPath, slotName, slot)) {
+        return -1;
     }
 
     _presentSlots |= (1 << slot);
+    _nextSeq = (seqNum < UINT32_MAX) ? (seqNum + 1U) : 1U;
     _nextSlot = (uint8_t)((slot + 1) % HISTORY_SLOTS);
     SB_LOGI("External shot %u saved to %s (%.1fs, peak %.2f bar, %.1f g)",
             slot, slotName, durationMs / 1000.0f, peakBar, doseG);

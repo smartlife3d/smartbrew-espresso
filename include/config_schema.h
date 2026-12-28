@@ -163,6 +163,78 @@ static constexpr float SB_PRESSURE_FS[SENSOR_RANGE_COUNT] = {12.0f, 16.0f};
 // Default safety cut-off per SensorRange (docs/Architecture.md)
 static constexpr float SB_PRESSURE_SAFETY[SENSOR_RANGE_COUNT] = {12.5f, 15.0f};
 
+// Documented pressure signal chain (docs/Hardware.md §2, §6.3, §7):
+//   0.5-4.5 V nominal transducer through R1=10k +/-1% / R2=20k +/-1% metal-film divider ->
+//   divider ratio k in [19.8/29.9, 20.2/30.1] = [0.662207, 0.671096] (nominal 2/3 = 0.666667):
+//   nominal 333.33 mV (0 bar) to 3000.00 mV (FS), span 2666.67 mV,
+//   open-wire < 133.33 mV (200 mV at sensor), electrical over-range / short > 3050 mV.
+//
+// Documented assumption on unmodeled hardware tolerances:
+//   The repository specifies 1% divider resistors (docs/Hardware.md §2) and nominal 0.5-4.5 V
+//   transducer output, but does not specify tolerance bands for the 5 V PSU rail, third-party
+//   transducer sensitivity/offset, or ADC reference error. Without reference-gauge calibration
+//   firmware cannot observe unmodeled supply/transducer gain sag, so sbSensorCalValid() enforces:
+//     1. Plausible field-trim bounds around nominal (zero 250..420 mV, fs 2700..3050 mV capped
+//        at electrical over-range, span 2350..2800 mV).
+//     2. Non-tautological worst-case documented 1%-divider cutoff envelope at pRef = min(effSafety,
+//        fsBar): for a nominal 0.5-4.5 V transducer through the worst-case -1% divider ratio
+//        (SB_DIVIDER_RATIO_MIN = 19.8/29.9), the accepted calibration must neither under-read pRef
+//        by more than SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR (0.5 bar) nor push the worst-case-divider
+//        cutoff trip point above pRef + SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR.
+//     3. Software safety cutoff always remains clamped to [1.0, SB_PRESSURE_SAFETY[sensorRange]],
+//        with electrical over-range (> 3050 mV) active as an independent hardware backstop.
+static constexpr float SB_SENSOR_OVERRANGE_MV           = 3050.0f;
+static constexpr float SB_TRANSDUCER_NOM_ZERO_MV        = 500.0f;
+static constexpr float SB_TRANSDUCER_NOM_SPAN_MV        = 4000.0f;
+static constexpr float SB_DIVIDER_RATIO_NOM             = 20.0f / 30.0f;    // 0.666667
+static constexpr float SB_DIVIDER_RATIO_MIN             = 19.8f / 29.9f;    // R1 +1%, R2 -1%
+static constexpr float SB_SENSOR_NOM_ZERO_MV            = SB_TRANSDUCER_NOM_ZERO_MV * SB_DIVIDER_RATIO_NOM;
+static constexpr float SB_SENSOR_NOM_FS_MV              = (SB_TRANSDUCER_NOM_ZERO_MV + SB_TRANSDUCER_NOM_SPAN_MV) * SB_DIVIDER_RATIO_NOM;
+static constexpr float SB_SENSOR_NOM_SPAN_MV            = SB_SENSOR_NOM_FS_MV - SB_SENSOR_NOM_ZERO_MV;
+static constexpr float SB_SENSOR_ZERO_MIN_MV            = 250.0f;
+static constexpr float SB_SENSOR_ZERO_MAX_MV            = 420.0f;
+static constexpr float SB_SENSOR_FS_MIN_MV              = 2700.0f;
+static constexpr float SB_SENSOR_FS_MAX_MV              = SB_SENSOR_OVERRANGE_MV;
+static constexpr float SB_SENSOR_MIN_SPAN_MV            = 2350.0f;
+static constexpr float SB_SENSOR_MAX_SPAN_MV            = 2800.0f;
+static constexpr float SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR = 0.5f;
+
+inline bool sbSensorCalValid(float zeroMv, float fsMv, uint8_t sensorRange = SENSOR_1_2MPA,
+                             float safetyBar = 0.0f) {
+    if (!isfinite(zeroMv) || !isfinite(fsMv)) return false;
+    if (zeroMv < SB_SENSOR_ZERO_MIN_MV || zeroMv > SB_SENSOR_ZERO_MAX_MV) return false;
+    if (fsMv < SB_SENSOR_FS_MIN_MV || fsMv > SB_SENSOR_FS_MAX_MV) return false;
+    const float span = fsMv - zeroMv;
+    if (span < SB_SENSOR_MIN_SPAN_MV || span > SB_SENSOR_MAX_SPAN_MV) return false;
+
+    const uint8_t idx = (sensorRange < SENSOR_RANGE_COUNT) ? sensorRange : (uint8_t)SENSOR_1_2MPA;
+    const float fsBar = SB_PRESSURE_FS[idx];
+    const float effSafety = (isfinite(safetyBar) && safetyBar >= 1.0f && safetyBar <= SB_PRESSURE_SAFETY[idx])
+                          ? safetyBar : SB_PRESSURE_SAFETY[idx];
+
+    // Worst-case documented 1%-divider cutoff envelope at pRef = min(effSafety, fsBar).
+    // Note: vTrip <= SB_SENSOR_OVERRANGE_MV is already guaranteed by fsMv <= SB_SENSOR_OVERRANGE_MV
+    // and pRef <= fsBar, so no redundant voltage-trip check is needed here.
+    const float pRef = (effSafety < fsBar) ? effSafety : fsBar;
+    const float vSensorAtRef = SB_TRANSDUCER_NOM_ZERO_MV + (pRef / fsBar) * SB_TRANSDUCER_NOM_SPAN_MV;
+    const float vNodeMinDivAtRef = vSensorAtRef * SB_DIVIDER_RATIO_MIN;
+    const float pCalAtMinDiv = ((vNodeMinDivAtRef - zeroMv) / span) * fsBar;
+    if (!isfinite(pCalAtMinDiv) || (pCalAtMinDiv + SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR < pRef)) {
+        return false;
+    }
+
+    // Dual check: the nominal-transducer pressure required to reach the software trip voltage
+    // under the worst-case -1% divider must not exceed pRef + SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR
+    // (tighter than the under-read check whenever calibrated span > nominal -1% divider span).
+    const float vTrip = zeroMv + (pRef / fsBar) * span;
+    const float vSensorTripWorstDiv = vTrip / SB_DIVIDER_RATIO_MIN;
+    const float pTripWorstDiv = ((vSensorTripWorstDiv - SB_TRANSDUCER_NOM_ZERO_MV) / SB_TRANSDUCER_NOM_SPAN_MV) * fsBar;
+    if (!isfinite(pTripWorstDiv) || (pTripWorstDiv > pRef + SB_SENSOR_MAX_CUTOFF_UNDERREAD_BAR)) {
+        return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Compile-time defaults
 // ------------------------------------------------------------------------------------------------
@@ -228,10 +300,18 @@ public:
     SystemConfig&       cfg()       { return _cfg; }
     const SystemConfig& cfg() const { return _cfg; }
 
-    float pressureFsBar()    const { return SB_PRESSURE_FS[_cfg.sensorRange]; }
+    float pressureFsBar()    const {
+        const uint8_t idx = (_cfg.sensorRange < SENSOR_RANGE_COUNT) ? _cfg.sensorRange : (uint8_t)SENSOR_1_2MPA;
+        return SB_PRESSURE_FS[idx];
+    }
     float safetyPressureBar() const {
-        return _cfg.maxSafetyPressureBar > 0.05f ? _cfg.maxSafetyPressureBar
-                                                 : SB_PRESSURE_SAFETY[_cfg.sensorRange];
+        const uint8_t idx = (_cfg.sensorRange < SENSOR_RANGE_COUNT) ? _cfg.sensorRange : (uint8_t)SENSOR_1_2MPA;
+        const float maxAllowed = SB_PRESSURE_SAFETY[idx];
+        if (!isfinite(_cfg.maxSafetyPressureBar) || _cfg.maxSafetyPressureBar <= 0.05f) {
+            return maxAllowed;
+        }
+        return _cfg.maxSafetyPressureBar < 1.0f ? 1.0f
+             : (_cfg.maxSafetyPressureBar > maxAllowed ? maxAllowed : _cfg.maxSafetyPressureBar);
     }
     uint8_t headspaceBar()   const { return _cfg.headspaceAntiWindupBar; }
 

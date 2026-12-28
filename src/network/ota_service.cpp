@@ -6,6 +6,7 @@
 #include "logger.h"
 #include "hal/hal_psm.h"
 #include "hal/hal_button.h"
+#include "hal/hal_pressure.h"
 #include "brew_controller.h"
 
 #include <esp_task_wdt.h>
@@ -48,44 +49,181 @@ void OtaService::begin() {
 void OtaService::disarmForFlash() {
     SB_BANNER("");
     SB_LOGE("*** DISARMING POWER STAGE FOR FIRMWARE FLASH ***");
-    g_brew.requestStop("OTA disarm");
     g_psm.disarm();
-    g_button.abort();
+    g_button.disarm();
     g_psm.setDutyPct(0.0f);
     digitalWrite(PIN_PSM_GATE, LOW);
     digitalWrite(PIN_BTN_TRIG, LOW);
-    SB_LOGE("*** PSM DISARMED - the pump cannot be driven during the flash. ***");
+    SB_LOGE("*** PSM & BUTTON DISARMED - physical outputs cannot be driven during flash. ***");
     SB_BANNER("");
     delay(50);
 }
 
 void OtaService::rearmAfterFailure() {
-    g_psm.arm();
-    g_button.begin();
+    // Hardware re-arming is serialized on Core 1 via releaseOtaMaintenance() so arming cannot
+    // race physical control or another OTA session.
     g_ota._lastChunkMs.store(0, std::memory_order_relaxed);
     if (g_ota._result.load(std::memory_order_relaxed) == OtaResult::RUNNING) {
         g_ota._result.store(OtaResult::ERROR, std::memory_order_relaxed);
     }
-    SB_LOGI("Power stage and virtual button re-armed after OTA failure or abort.");
+    g_brew.releaseOtaMaintenance(true);
+    SB_LOGI("Power stage re-armed via Core 1 (gate inhibited pending safety-hold evaluation) and button restored.");
+}
+
+void OtaService::scheduleReboot(uint32_t delayMs) {
+    const uint32_t now = millis();
+    bool shouldSpawn = false;
+    portENTER_CRITICAL(&_sessionMux);
+    if (!_rebootPending.load(std::memory_order_relaxed)) {
+        _rebootRequestedMs.store(now, std::memory_order_relaxed);
+        _rebootDelayMs.store(delayMs, std::memory_order_relaxed);
+        _rebootPending.store(true, std::memory_order_release);
+    } else {
+        // Allow shortening an already-armed fallback deadline (e.g. HTTP completion callback
+        // sending 200 OK after final chunk armed the fallback), never extending it.
+        const uint32_t req      = _rebootRequestedMs.load(std::memory_order_relaxed);
+        const uint32_t curDelay = _rebootDelayMs.load(std::memory_order_relaxed);
+        const uint32_t elapsed  = (uint32_t)(now - req);
+        const uint32_t newTotal = elapsed + delayMs;
+        if (newTotal >= elapsed && newTotal < curDelay) {
+            _rebootDelayMs.store(newTotal, std::memory_order_release);
+        }
+    }
+    if (!_rebootTaskSpawned) {
+        _rebootTaskSpawned = true;
+        shouldSpawn = true;
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+
+    if (!shouldSpawn) {
+        return;
+    }
+    const BaseType_t ok = xTaskCreate([](void* arg) {
+        auto* self = static_cast<OtaService*>(arg);
+        for (;;) {
+            const uint32_t req = self->_rebootRequestedMs.load(std::memory_order_acquire);
+            const uint32_t dly = self->_rebootDelayMs.load(std::memory_order_acquire);
+            if ((uint32_t)(millis() - req) >= dly) {
+                ESP.restart();
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }, "reboot", 2048, this, 1, nullptr);
+    if (ok != pdPASS) {
+        SB_LOGE("OTA reboot task spawn failed - deterministic watchdog fallback will restart in %lu ms",
+                (unsigned long)delayMs);
+    }
+}
+
+void OtaService::finishSession(uint32_t sessionId, bool success, bool keepMaintenanceForReboot,
+                               const char* abortErr) {
+    // Fast pre-check before acquiring _flashMutex: terminal or already-cleaning sessions are immutable.
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionId != sessionId || _sessionState != OtaSessionState::ACTIVE) {
+        portEXIT_CRITICAL(&_sessionMux);
+        return;
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+
+    // Serialize cancellation and finalization strictly through _flashMutex -> _sessionMux so an
+    // in-flight Update.end(true) completes and commits FINALIZED_REBOOT before cleanup can inspect
+    // the lifecycle state.
+    if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
+
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionId != sessionId || _sessionState != OtaSessionState::ACTIVE) {
+        // Either Update.end(true) won and transitioned to FINALIZED_REBOOT while we waited for
+        // _flashMutex, or another cleanup owner already claimed/finished this session.
+        portEXIT_CRITICAL(&_sessionMux);
+        if (_flashMutex) xSemaphoreGive(_flashMutex);
+        return;
+    }
+    if (success && keepMaintenanceForReboot) {
+        _sessionState = OtaSessionState::FINALIZED_REBOOT;
+        _uploadOwner  = nullptr;
+        portEXIT_CRITICAL(&_sessionMux);
+        _connecting.store(false, std::memory_order_release);
+        if (_flashMutex) xSemaphoreGive(_flashMutex);
+        return;
+    }
+    _sessionState = OtaSessionState::CLEANING_UP;
+    portEXIT_CRITICAL(&_sessionMux);
+
+    _connecting.store(false, std::memory_order_release);
+
+    if (Update.isRunning()) {
+        Update.abort();
+    }
+    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING) {
+        _result.store(OtaResult::ERROR, std::memory_order_relaxed);
+    }
+    if (abortErr && abortErr[0] && _lastError[0] == '\0') {
+        strlcpy(_lastError, abortErr, sizeof(_lastError));
+    }
+    rearmAfterFailure();
+
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionId == sessionId) {
+        _sessionKind     = OtaSessionKind::NONE;
+        _sessionState    = OtaSessionState::IDLE;
+        _uploadOwner     = nullptr;
+        _sessionAborting = false;
+        _maintenanceActive.store(false, std::memory_order_release);
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+
+    if (_flashMutex) xSemaphoreGive(_flashMutex);
 }
 
 void OtaService::abort() {
-    _aborted.store(true, std::memory_order_relaxed);
-    if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING) {
-        Update.abort();
-        _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-        strlcpy(_lastError, "OTA aborted by watchdog or user", sizeof(_lastError));
-        rearmAfterFailure();
+    OtaSessionKind kind = OtaSessionKind::NONE;
+    OtaSessionState st = OtaSessionState::IDLE;
+    uint32_t sid = 0;
+    portENTER_CRITICAL(&_sessionMux);
+    // Finalized sessions awaiting reboot and sessions already cleaning up or idle are immutable.
+    if (_sessionState != OtaSessionState::ACTIVE && _sessionState != OtaSessionState::PREPARING) {
+        portEXIT_CRITICAL(&_sessionMux);
+        return;
     }
-    if (_flashMutex) xSemaphoreGive(_flashMutex);
-    _downloadInProgress.store(false, std::memory_order_relaxed);
+    _aborted.store(true, std::memory_order_release);
+    _sessionAborting = true;
+    kind = _sessionKind;
+    st   = _sessionState;
+    sid  = _sessionId;
+    portEXIT_CRITICAL(&_sessionMux);
+
+    if (kind == OtaSessionKind::UPLOAD && st == OtaSessionState::ACTIVE) {
+        // Browser upload has no background worker task to clean up after a dropped socket:
+        // serialize cleanup against _flashMutex; if finalization wins first, finishSession()
+        // observes FINALIZED_REBOOT and leaves hardware disarmed for reboot.
+        finishSession(sid, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                      "OTA aborted by watchdog or user");
+    }
+    // For URL_DOWNLOAD, retain ownership until updateFromUrl()'s worker task exits and invokes
+    // finishSession(sid, false, false, ...), preventing a new session from racing the exiting worker.
 }
 
 void OtaService::checkWatchdog() {
+    // Deterministic fallback reboot if xTaskCreate("reboot") failed after a successful OTA.
+    if (_rebootPending.load(std::memory_order_acquire)) {
+        const uint32_t reqMs   = _rebootRequestedMs.load(std::memory_order_acquire);
+        const uint32_t delayMs = _rebootDelayMs.load(std::memory_order_acquire);
+        if ((uint32_t)(millis() - reqMs) >= delayMs) {
+            SB_LOGW("Executing fallback reboot after successful OTA");
+            ESP.restart();
+        }
+        return;
+    }
+    if (_connecting.load(std::memory_order_acquire)) return;
+    if (!_maintenanceActive.load(std::memory_order_acquire)) return;
+    OtaSessionState st = OtaSessionState::IDLE;
+    portENTER_CRITICAL(&_sessionMux);
+    st = _sessionState;
+    portEXIT_CRITICAL(&_sessionMux);
+    if (st != OtaSessionState::ACTIVE) return;
     const uint32_t last = _lastChunkMs.load(std::memory_order_relaxed);
-    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING && last != 0 && (millis() - last > 30000UL)) {
-        SB_LOGE("OTA upload timeout (>30s) - aborting and re-arming");
+    if (last != 0 && (uint32_t)(millis() - last) > 30000UL) {
+        SB_LOGE("OTA session stalled (>30s) - aborting and recovering");
         abort();
     }
 }
@@ -98,36 +236,228 @@ void OtaService::reportAfterUpdate() {
 }
 
 // -------------------------------------------------------------------------------------------------
-void OtaService::onUploadStart() {
-    disarmForFlash();
-    _result.store(OtaResult::RUNNING, std::memory_order_relaxed);
-    _aborted.store(false, std::memory_order_relaxed);
+bool OtaService::tryBeginUpload(void* owner, uint32_t& outSessionId) {
+    if (!owner) return false;
+    uint32_t sid = 0;
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionState != OtaSessionState::IDLE || _sessionKind != OtaSessionKind::NONE) {
+        portEXIT_CRITICAL(&_sessionMux);
+        SB_LOGW("Browser upload rejected: OTA session already in progress");
+        return false;
+    }
+    _sessionKind     = OtaSessionKind::UPLOAD;
+    _sessionState    = OtaSessionState::PREPARING;
+    _sessionId       = ++_nextSessionId;
+    sid              = _sessionId;
+    _uploadOwner     = owner;
+    _sessionAborting = false;
+    // Initialize cancellation & progress state during admission so an abort during disarm/delay
+    // can never be overwritten.
+    _aborted.store(false, std::memory_order_release);
+    _connecting.store(false, std::memory_order_release);
+    _result.store(OtaResult::RUNNING, std::memory_order_release);
     _written.store(0, std::memory_order_relaxed);
     _total.store(0, std::memory_order_relaxed);
     _lastChunkMs.store(millis(), std::memory_order_relaxed);
     _msg[0] = '\0';
     _lastError[0] = '\0';
+    _maintenanceActive.store(true, std::memory_order_release);
+    outSessionId = sid;
+    portEXIT_CRITICAL(&_sessionMux);
+
+    // Handshake with Core 1: Core 1 verifies IDLE / no AC / no calibration / no button pulse in
+    // flight and disarms PSM + button itself before flash operations may begin.
+    if (!g_brew.acquireOtaMaintenance(500)) {
+        SB_LOGW("Browser upload rejected: Core 1 denied OTA maintenance (machine busy, calibrating, or AC active)");
+        portENTER_CRITICAL(&_sessionMux);
+        if (_sessionId == sid && _sessionState == OtaSessionState::PREPARING) {
+            _sessionKind     = OtaSessionKind::NONE;
+            _sessionState    = OtaSessionState::IDLE;
+            _uploadOwner     = nullptr;
+            _sessionAborting = false;
+            _result.store(OtaResult::IDLE, std::memory_order_release);
+            _maintenanceActive.store(false, std::memory_order_release);
+        }
+        portEXIT_CRITICAL(&_sessionMux);
+        return false;
+    }
+
+    bool abortedEarly = false;
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionId == sid && _sessionState == OtaSessionState::PREPARING) {
+        _sessionState = OtaSessionState::ACTIVE;
+        abortedEarly  = _sessionAborting || _aborted.load(std::memory_order_acquire);
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+    if (abortedEarly) {
+        finishSession(sid, /*success=*/false, /*keepMaintenanceForReboot=*/false);
+        return false;
+    }
+    return true;
+}
+
+bool OtaService::tryBeginDownload(uint32_t& outSessionId) {
+    uint32_t sid = 0;
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionState != OtaSessionState::IDLE || _sessionKind != OtaSessionKind::NONE) {
+        portEXIT_CRITICAL(&_sessionMux);
+        SB_LOGW("OTA from URL rejected: OTA session already in progress");
+        return false;
+    }
+    _sessionKind     = OtaSessionKind::URL_DOWNLOAD;
+    _sessionState    = OtaSessionState::PREPARING;
+    _sessionId       = ++_nextSessionId;
+    sid              = _sessionId;
+    _uploadOwner     = nullptr;
+    _sessionAborting = false;
+    // Initialize cancellation & progress state during admission so an abort during disarm/delay
+    // is never lost.
+    _aborted.store(false, std::memory_order_release);
+    _connecting.store(false, std::memory_order_release);
+    _result.store(OtaResult::RUNNING, std::memory_order_release);
+    _written.store(0, std::memory_order_relaxed);
+    _total.store(0, std::memory_order_relaxed);
+    _lastChunkMs.store(millis(), std::memory_order_relaxed);
+    _msg[0] = '\0';
+    _lastError[0] = '\0';
+    _maintenanceActive.store(true, std::memory_order_release);
+    outSessionId = sid;
+    portEXIT_CRITICAL(&_sessionMux);
+
+    if (!g_brew.acquireOtaMaintenance(500)) {
+        SB_LOGW("OTA from URL rejected: Core 1 denied OTA maintenance (machine busy, calibrating, or AC active)");
+        strlcpy(_lastError, "machine busy, calibrating, or pump active", sizeof(_lastError));
+        portENTER_CRITICAL(&_sessionMux);
+        if (_sessionId == sid && _sessionState == OtaSessionState::PREPARING) {
+            _sessionKind     = OtaSessionKind::NONE;
+            _sessionState    = OtaSessionState::IDLE;
+            _uploadOwner     = nullptr;
+            _sessionAborting = false;
+            _result.store(OtaResult::ERROR, std::memory_order_release);
+            _maintenanceActive.store(false, std::memory_order_release);
+        }
+        portEXIT_CRITICAL(&_sessionMux);
+        return false;
+    }
+
+    bool abortedEarly = false;
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionId == sid && _sessionState == OtaSessionState::PREPARING) {
+        _sessionState = OtaSessionState::ACTIVE;
+        abortedEarly  = _sessionAborting || _aborted.load(std::memory_order_acquire);
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+    if (abortedEarly) {
+        finishSession(sid, /*success=*/false, /*keepMaintenanceForReboot=*/false);
+        return false;
+    }
+    return true;
+}
+
+bool OtaService::isUploadOwner(void* owner) const {
+    if (!owner) return false;
+    portENTER_CRITICAL(&_sessionMux);
+    const bool owns = (_sessionKind == OtaSessionKind::UPLOAD &&
+                       _sessionState == OtaSessionState::ACTIVE &&
+                       _uploadOwner == owner);
+    portEXIT_CRITICAL(&_sessionMux);
+    return owns;
+}
+
+bool OtaService::finishUpload(void* owner, bool& outOk) {
+    outOk = false;
+    if (!owner) return false;
+    uint32_t sid = 0;
+    portENTER_CRITICAL(&_sessionMux);
+    if (_sessionKind != OtaSessionKind::UPLOAD || _uploadOwner != owner) {
+        portEXIT_CRITICAL(&_sessionMux);
+        return false;
+    }
+    if (_sessionState == OtaSessionState::FINALIZED_REBOOT) {
+        // Already finalized and committed to flash: terminal until reboot.
+        _uploadOwner = nullptr;
+        portEXIT_CRITICAL(&_sessionMux);
+        outOk = true;
+        return true;
+    }
+    if (_sessionState != OtaSessionState::ACTIVE) {
+        // Another caller (e.g., watchdog abort) already owns cleanup.
+        portEXIT_CRITICAL(&_sessionMux);
+        return false;
+    }
+    sid = _sessionId;
+    portEXIT_CRITICAL(&_sessionMux);
+
+    // Did not reach FINALIZED_REBOOT (aborted, truncated, or Update.end failed): run single-owner
+    // recovery before releasing ownership.
+    outOk = false;
+    finishSession(sid, /*success=*/false, /*keepMaintenanceForReboot=*/false);
+    return true;
+}
+
+void OtaService::onUploadStart() {
+    // State (_result, _aborted, _written, _lastChunkMs) was already initialized during admission
+    // so an abort arriving during disarmForFlash() is preserved.
+    disarmForFlash();
     SB_LOGI("OTA upload started.");
 }
 
-void OtaService::onUploadChunk(uint8_t* data, size_t len, size_t index, size_t total, bool final) {
-    // If a background URL download is active, refuse immediately without blocking!
-    if (_downloadInProgress.load(std::memory_order_relaxed)) {
-        SB_LOGW("Browser upload rejected: background OTA download in progress");
-        return;
+void OtaService::onUploadChunk(void* owner, uint8_t* data, size_t len, size_t index, size_t total, bool final) {
+    uint32_t admittedSid = 0;
+    if (index == 0) {
+        if (!tryBeginUpload(owner, admittedSid)) {
+            return;
+        }
+    } else {
+        // Only the winning upload request may feed subsequent chunks.
+        if (!isUploadOwner(owner)) {
+            return;
+        }
+        // R3-06: Sticky abort. If aborted, reject chunks until a fresh upload starts at index 0.
+        if (_aborted.load(std::memory_order_acquire) ||
+            _result.load(std::memory_order_relaxed) != OtaResult::RUNNING) {
+            return;
+        }
     }
 
-    // R3-06: Sticky abort. If aborted, reject chunks until a fresh upload starts at index 0.
-    if (index != 0 && (_aborted.load(std::memory_order_relaxed) || _result.load(std::memory_order_relaxed) != OtaResult::RUNNING)) {
+    if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
+
+    // Revalidate session ownership, session ID (on index 0), and ACTIVE state AFTER acquiring
+    // _flashMutex so a cancellation completing between admission/pre-check and lock acquisition
+    // can never let an obsolete callback execute disarmForFlash(), Update.begin(), or flash writes.
+    bool activeOwner = false;
+    portENTER_CRITICAL(&_sessionMux);
+    activeOwner = (_sessionKind == OtaSessionKind::UPLOAD &&
+                   _sessionState == OtaSessionState::ACTIVE &&
+                   _uploadOwner == owner &&
+                   !_sessionAborting &&
+                   (index != 0 || _sessionId == admittedSid));
+    portEXIT_CRITICAL(&_sessionMux);
+
+    if (!activeOwner || _aborted.load(std::memory_order_acquire) || g_psm.isArmed()) {
+        if (_flashMutex) xSemaphoreGive(_flashMutex);
         return;
     }
-
-    _lastChunkMs.store(millis(), std::memory_order_relaxed);
 
     if (index == 0) {
-        if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
         onUploadStart();
         _total.store(total, std::memory_order_relaxed);
+        // Re-check after disarmForFlash() (which sleeps 50 ms) in case abort() arrived.
+        portENTER_CRITICAL(&_sessionMux);
+        activeOwner = (_sessionKind == OtaSessionKind::UPLOAD &&
+                       _sessionState == OtaSessionState::ACTIVE &&
+                       _sessionId == admittedSid &&
+                       _uploadOwner == owner &&
+                       !_sessionAborting);
+        portEXIT_CRITICAL(&_sessionMux);
+        if (!activeOwner || _aborted.load(std::memory_order_acquire) || g_psm.isArmed()) {
+            _result.store(OtaResult::ERROR, std::memory_order_relaxed);
+            _aborted.store(true, std::memory_order_release);
+            strlcpy(_lastError, "OTA aborted or power stage armed before flash write", sizeof(_lastError));
+            SB_LOGE("OTA ERROR: %s", _lastError);
+            if (_flashMutex) xSemaphoreGive(_flashMutex);
+            return;
+        }
         // `total` is the request's Content-Length: the whole multipart body, i.e. the file plus
         // the form boundaries and part headers. Sizing the update with it left every upload a
         // few hundred bytes short, and Update.end() then aborted it (UPDATE_ERROR_ABORT, 12).
@@ -138,50 +468,88 @@ void OtaService::onUploadChunk(uint8_t* data, size_t len, size_t index, size_t t
         const size_t targetSize = UPDATE_SIZE_UNKNOWN;
         if (!Update.begin(targetSize, U_FLASH)) {
             _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-            _aborted.store(true, std::memory_order_relaxed);
+            _aborted.store(true, std::memory_order_release);
             snprintf(_lastError, sizeof(_lastError), "Update.begin failed (target %u, free %u)",
                      (unsigned)targetSize, (unsigned)maxSpace);
             SB_LOGE("OTA ERROR: %s", _lastError);
-            rearmAfterFailure();
             if (_flashMutex) xSemaphoreGive(_flashMutex);
             return;
         }
-        if (_flashMutex) xSemaphoreGive(_flashMutex);
     }
 
-    if (!Update.isRunning() || _aborted.load(std::memory_order_relaxed)) {
+    _lastChunkMs.store(millis(), std::memory_order_relaxed);
+
+    if (!Update.isRunning()) {
+        if (_flashMutex) xSemaphoreGive(_flashMutex);
         return;
     }
 
-    if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-    size_t w = Update.write(data, len);
-    _written.fetch_add(w, std::memory_order_relaxed);
-    if (w != len) {
-        _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-        _aborted.store(true, std::memory_order_relaxed);
-        snprintf(_lastError, sizeof(_lastError), "short write %u/%u", (unsigned)w, (unsigned)len);
-        Update.abort();
-        SB_LOGE("OTA ERROR: %s", _lastError);
-        rearmAfterFailure();
-        if (_flashMutex) xSemaphoreGive(_flashMutex);
-        return;
+    if (len > 0) {
+        size_t w = Update.write(data, len);
+        _written.fetch_add(w, std::memory_order_relaxed);
+        if (w != len) {
+            _result.store(OtaResult::ERROR, std::memory_order_relaxed);
+            _aborted.store(true, std::memory_order_release);
+            snprintf(_lastError, sizeof(_lastError), "short write %u/%u", (unsigned)w, (unsigned)len);
+            Update.abort();
+            SB_LOGE("OTA ERROR: %s", _lastError);
+            if (_flashMutex) xSemaphoreGive(_flashMutex);
+            return;
+        }
     }
 
     if (final) {
+        // Re-check abort before committing the boot image.
+        bool abortBeforeCommit = false;
+        portENTER_CRITICAL(&_sessionMux);
+        abortBeforeCommit = (_sessionKind != OtaSessionKind::UPLOAD ||
+                             _sessionState != OtaSessionState::ACTIVE ||
+                             _uploadOwner != owner ||
+                             _sessionAborting);
+        portEXIT_CRITICAL(&_sessionMux);
+        if (abortBeforeCommit || _aborted.load(std::memory_order_acquire) || g_psm.isArmed()) {
+            _result.store(OtaResult::ERROR, std::memory_order_relaxed);
+            _aborted.store(true, std::memory_order_release);
+            if (_lastError[0] == '\0') {
+                strlcpy(_lastError, "OTA aborted before image finalization", sizeof(_lastError));
+            }
+            Update.abort();
+            if (_flashMutex) xSemaphoreGive(_flashMutex);
+            return;
+        }
+
         // end(true): finalise the bytes written (the update was opened unsized). The rollback
         // does not depend on this flag: the new image boots in PENDING_VERIFY and the control
         // task calls esp_ota_mark_app_valid_cancel_rollback() once it has run cleanly.
         if (Update.end(true)) {
-            _result.store(OtaResult::OK, std::memory_order_relaxed);
-            snprintf(_msg, sizeof(_msg), "%u bytes", (unsigned)_written.load(std::memory_order_relaxed));
-            SB_LOGI("OTA write complete (%u bytes).", (unsigned)_written.load(std::memory_order_relaxed));
+            // Transition ACTIVE -> FINALIZED_REBOOT while still holding _flashMutex so any
+            // concurrent finishSession() waiting on _flashMutex observes FINALIZED_REBOOT and
+            // cannot re-arm hardware or release maintenance ownership.
+            bool finalized = false;
+            portENTER_CRITICAL(&_sessionMux);
+            if (_sessionKind == OtaSessionKind::UPLOAD &&
+                _sessionState == OtaSessionState::ACTIVE &&
+                _uploadOwner == owner) {
+                _sessionState = OtaSessionState::FINALIZED_REBOOT;
+                finalized = true;
+            }
+            portEXIT_CRITICAL(&_sessionMux);
+            if (finalized) {
+                _result.store(OtaResult::OK, std::memory_order_release);
+                snprintf(_msg, sizeof(_msg), "%u bytes", (unsigned)_written.load(std::memory_order_relaxed));
+                SB_LOGI("OTA write complete (%u bytes). Arming deterministic reboot.",
+                        (unsigned)_written.load(std::memory_order_relaxed));
+                // Arm deterministic reboot immediately upon flash commitment so the controller
+                // cannot stay disarmed indefinitely if the HTTP completion callback never runs.
+                // The HTTP completion handler can still send 200 OK and shorten this deadline.
+                scheduleReboot(1500);
+            }
         } else {
             _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-            _aborted.store(true, std::memory_order_relaxed);
+            _aborted.store(true, std::memory_order_release);
             snprintf(_lastError, sizeof(_lastError), "Update.end failed (%d)", Update.getError());
             Update.abort();
             SB_LOGE("OTA ERROR: %s", _lastError);
-            rearmAfterFailure();
         }
     }
 
@@ -194,52 +562,58 @@ bool OtaService::updateFromUrl(const char* url) {
         SB_LOGW("OTA from URL: no URL configured");
         return false;
     }
-
-    bool expected = false;
-    if (!_downloadInProgress.compare_exchange_strong(expected, true)) {
-        SB_LOGW("OTA from URL rejected: download already in progress");
+    if (strncasecmp(url, "https://", 8) != 0) {
+        SB_LOGE("OTA from URL rejected: non-HTTPS URL not permitted");
+        strlcpy(_lastError, "HTTPS URL required", sizeof(_lastError));
         return false;
     }
 
-    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING) {
-        SB_LOGW("OTA already running");
-        _downloadInProgress.store(false, std::memory_order_relaxed);
+    uint32_t sessionId = 0;
+    if (!tryBeginDownload(sessionId)) {
         return false;
     }
 
     disarmForFlash();
 
-    _result.store(OtaResult::RUNNING, std::memory_order_relaxed);
-    _aborted.store(false, std::memory_order_relaxed);
-    _written.store(0, std::memory_order_relaxed);
+    // Check for an abort that arrived during admission or disarmForFlash() (state was already
+    // initialized in tryBeginDownload() so early aborts are never overwritten).
+    if (_aborted.load(std::memory_order_acquire)) {
+        SB_LOGW("OTA download aborted before connect");
+        finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                      "OTA aborted by watchdog or user");
+        return false;
+    }
     _lastChunkMs.store(millis(), std::memory_order_relaxed);
+    _connecting.store(true, std::memory_order_release);
 
     HTTPClient http;
-    WiFiClient plainClient;
     WiFiClientSecure secureClient;
-    const bool isHttps = (strncasecmp(url, "https://", 8) == 0);
-    if (isHttps) {
-        secureClient.setInsecure();
-    }
-    const bool httpBegun = isHttps ? http.begin(secureClient, url) : http.begin(plainClient, url);
+    // TODO(security): Pin DigiCert Global Root G2 (or Mozilla CA bundle) via
+    // secureClient.setCACert(...) instead of setInsecure(). ESP-IDF's embedded SHA-256 check only
+    // verifies transfer integrity, not authenticity against a LAN MITM.
+    secureClient.setInsecure();
+    const bool httpBegun = http.begin(secureClient, url);
     if (!httpBegun) {
         _result.store(OtaResult::ERROR, std::memory_order_relaxed);
         strlcpy(_lastError, "bad URL", sizeof(_lastError));
-        rearmAfterFailure();
-        _downloadInProgress.store(false, std::memory_order_relaxed);
+        finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false);
         return false;
     }
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(20000);
 
     const int code = http.GET();
-    if (code != 200) {
+    _lastChunkMs.store(millis(), std::memory_order_relaxed);
+    _connecting.store(false, std::memory_order_release);
+    if (code != 200 || _aborted.load(std::memory_order_acquire)) {
         _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-        snprintf(_lastError, sizeof(_lastError), "HTTP %d", code);
-        SB_LOGE("OTA pull failed: HTTP %d", code);
+        if (!_aborted.load(std::memory_order_acquire)) {
+            snprintf(_lastError, sizeof(_lastError), "HTTP %d", code);
+            SB_LOGE("OTA pull failed: HTTP %d", code);
+        }
         http.end();
-        rearmAfterFailure();
-        _downloadInProgress.store(false, std::memory_order_relaxed);
+        finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                      "OTA aborted by watchdog or user");
         return false;
     }
 
@@ -247,17 +621,27 @@ bool OtaService::updateFromUrl(const char* url) {
     WiFiClient* stream = http.getStreamPtr();
 
     if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-    // Size the update with the download's own length when the server sends one; otherwise open
-    // it unsized. Either way end(true) below finalises exactly the bytes received.
-    const bool beginOk = Update.begin(len > 0 ? (size_t)len : UPDATE_SIZE_UNKNOWN, U_FLASH);
+    bool beginOk = false;
+    if (_aborted.load(std::memory_order_acquire) || g_psm.isArmed()) {
+        SB_LOGE("OTA aborted or power stage armed before Update.begin() - refusing flash erase");
+        strlcpy(_lastError, _aborted.load(std::memory_order_relaxed)
+                            ? "OTA aborted before flash write"
+                            : "power stage armed before flash write",
+                sizeof(_lastError));
+    } else {
+        // Size the update with the download's own length when the server sends one; otherwise open
+        // it unsized. Either way end(true) below finalises exactly the bytes received.
+        beginOk = Update.begin(len > 0 ? (size_t)len : UPDATE_SIZE_UNKNOWN, U_FLASH);
+        if (!beginOk) {
+            strlcpy(_lastError, "Update.begin failed", sizeof(_lastError));
+        }
+    }
     if (_flashMutex) xSemaphoreGive(_flashMutex);
 
     if (!beginOk) {
         _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-        strlcpy(_lastError, "Update.begin failed", sizeof(_lastError));
         http.end();
-        rearmAfterFailure();
-        _downloadInProgress.store(false, std::memory_order_relaxed);
+        finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false);
         return false;
     }
 
@@ -268,38 +652,31 @@ bool OtaService::updateFromUrl(const char* url) {
     _lastChunkMs.store(millis(), std::memory_order_relaxed);
 
     while (http.connected() && ((len < 0) || (seen < len))) {
-        if (_aborted.load(std::memory_order_relaxed)) {
+        if (_aborted.load(std::memory_order_acquire)) {
             SB_LOGW("OTA download aborted by user/watchdog");
             http.end();
-            _downloadInProgress.store(false, std::memory_order_relaxed);
+            finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                          "OTA aborted by watchdog or user");
             return false;
         }
 
         // Overall 5-minute timeout
-        if (millis() - startMs > 300000UL) {
+        if ((uint32_t)(millis() - startMs) > 300000UL) {
             _result.store(OtaResult::ERROR, std::memory_order_relaxed);
             strlcpy(_lastError, "OTA download timeout (5 min exceeded)", sizeof(_lastError));
-            if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-            Update.abort();
-            if (_flashMutex) xSemaphoreGive(_flashMutex);
             http.end();
-            rearmAfterFailure();
-            _downloadInProgress.store(false, std::memory_order_relaxed);
+            finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false);
             return false;
         }
 
         const size_t avail = stream->available();
         if (!avail) {
             // 30 s stall timeout
-            if (millis() - _lastChunkMs.load(std::memory_order_relaxed) > 30000UL) {
+            if ((uint32_t)(millis() - _lastChunkMs.load(std::memory_order_relaxed)) > 30000UL) {
                 _result.store(OtaResult::ERROR, std::memory_order_relaxed);
                 strlcpy(_lastError, "OTA download stalled (>30s)", sizeof(_lastError));
-                if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-                Update.abort();
-                if (_flashMutex) xSemaphoreGive(_flashMutex);
                 http.end();
-                rearmAfterFailure();
-                _downloadInProgress.store(false, std::memory_order_relaxed);
+                finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false);
                 return false;
             }
             delay(1);
@@ -317,18 +694,22 @@ bool OtaService::updateFromUrl(const char* url) {
         _lastChunkMs.store(millis(), std::memory_order_relaxed);
 
         if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
+        if (_aborted.load(std::memory_order_acquire) || g_psm.isArmed()) {
+            if (_flashMutex) xSemaphoreGive(_flashMutex);
+            SB_LOGW("OTA download aborted or power stage armed mid-write");
+            http.end();
+            finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                          "OTA aborted by watchdog or user");
+            return false;
+        }
         size_t writtenBytes = Update.write(buf, (size_t)n);
         if (_flashMutex) xSemaphoreGive(_flashMutex);
 
         if (writtenBytes != (size_t)n) {
             _result.store(OtaResult::ERROR, std::memory_order_relaxed);
             snprintf(_lastError, sizeof(_lastError), "short write %u/%d", (unsigned)writtenBytes, n);
-            if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-            Update.abort();
-            if (_flashMutex) xSemaphoreGive(_flashMutex);
             http.end();
-            rearmAfterFailure();
-            _downloadInProgress.store(false, std::memory_order_relaxed);
+            finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false);
             return false;
         }
 
@@ -344,31 +725,38 @@ bool OtaService::updateFromUrl(const char* url) {
     if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
     // A download that ended early is caught here: with a known length, fewer bytes than `len`
     // means the stream broke off. end(true) would otherwise finalise a short image.
-    const bool complete = (len < 0) || (seen == len);
+    const bool abortedBeforeEnd = _aborted.load(std::memory_order_acquire) || g_psm.isArmed();
+    const bool complete = !abortedBeforeEnd && ((len < 0) || (seen == len));
     const bool endOk = complete && Update.end(true);
+    if (endOk) {
+        // Transition ACTIVE -> FINALIZED_REBOOT and arm reboot while still holding _flashMutex
+        // so terminal finalization is atomic against any concurrent abort().
+        portENTER_CRITICAL(&_sessionMux);
+        if (_sessionId == sessionId && _sessionState == OtaSessionState::ACTIVE) {
+            _sessionState = OtaSessionState::FINALIZED_REBOOT;
+            _uploadOwner  = nullptr;
+        }
+        portEXIT_CRITICAL(&_sessionMux);
+        _connecting.store(false, std::memory_order_release);
+        _result.store(OtaResult::OK, std::memory_order_release);
+        _written.store(got, std::memory_order_relaxed);
+        scheduleReboot(500);
+    }
     if (_flashMutex) xSemaphoreGive(_flashMutex);
 
-    _downloadInProgress.store(false, std::memory_order_relaxed);
-
     if (endOk) {
-        _result.store(OtaResult::OK, std::memory_order_relaxed);
-        _written.store(got, std::memory_order_relaxed);
         SB_LOGI("OTA pull complete: %u bytes. Rebooting into new firmware...", (unsigned)got);
         http.end();
-        xTaskCreate([](void*) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            ESP.restart();
-        }, "reboot", 2048, nullptr, 1, nullptr);
         return true;
     } else {
         _result.store(OtaResult::ERROR, std::memory_order_relaxed);
-        snprintf(_lastError, sizeof(_lastError), "Update.end failed after %u bytes", (unsigned)got);
-        if (_flashMutex) xSemaphoreTake(_flashMutex, portMAX_DELAY);
-        Update.abort();
-        if (_flashMutex) xSemaphoreGive(_flashMutex);
-        rearmAfterFailure();
+        if (!_aborted.load(std::memory_order_acquire)) {
+            snprintf(_lastError, sizeof(_lastError), "Update.end failed after %u bytes", (unsigned)got);
+        }
+        http.end();
+        finishSession(sessionId, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                      "OTA aborted by watchdog or user");
     }
-    http.end();
     return false;
 }
 
@@ -401,7 +789,7 @@ void saveInstalledMarker(OtaChannel ch, const ReleaseInfo& r) {
 }  // namespace
 
 bool OtaService::tryBeginReleaseJob() {
-    if (_result.load(std::memory_order_relaxed) == OtaResult::RUNNING) return false;
+    if (isBusy()) return false;
     ReleaseCheck expected = _relState.load(std::memory_order_acquire);
     if (expected == ReleaseCheck::CHECKING) return false;
     return _relState.compare_exchange_strong(expected, ReleaseCheck::CHECKING);
@@ -426,7 +814,10 @@ bool OtaService::checkRelease(OtaChannel channel) {
              SB_OTA_REPO, _rel.tag);
 
     WiFiClientSecure client;
-    client.setInsecure();   // same trust model as updateFromUrl(); the image is also SHA-256 checked
+    // TODO(security): Pin DigiCert Global Root G2 (or Mozilla CA bundle) via client.setCACert(...)
+    // instead of setInsecure(). ESP-IDF's embedded SHA-256 check verifies image integrity only, not
+    // transport authenticity.
+    client.setInsecure();
     HTTPClient http;
     if (!http.begin(client, url)) { finishCheck(false, "bad URL"); return false; }
     http.setUserAgent("espresso-profile-controller");   // the GitHub API rejects requests without one
@@ -499,22 +890,27 @@ bool OtaService::checkRelease(OtaChannel channel) {
     }
 
     strlcpy(_rel.name, doc["name"] | "", sizeof(_rel.name));
-    // Pick firmware.bin, or else the first .bin asset.
+    // Require exact target firmware asset name (no fallback to arbitrary first .bin asset).
     JsonObject pick;
     for (JsonObject a : doc["assets"].as<JsonArray>()) {
         const char* n = a["name"] | "";
-        const size_t nl = strlen(n);
-        if (strcmp(n, "firmware.bin") == 0) { pick = a; break; }
-        if (!pick && nl > 4 && strcmp(n + nl - 4, ".bin") == 0) pick = a;
+        if (strcmp(n, SB_OTA_ASSET_NAME) == 0) { pick = a; break; }
     }
-    if (pick.isNull()) { finishCheck(false, "release has no .bin asset"); return false; }
+    if (pick.isNull()) { finishCheck(false, "release missing " SB_OTA_ASSET_NAME); return false; }
 
     strlcpy(_rel.assetName, pick["name"] | "", sizeof(_rel.assetName));
-    strlcpy(_rel.assetUrl, pick["browser_download_url"] | "", sizeof(_rel.assetUrl));
+    const char* rawUrl = pick["browser_download_url"] | "";
+    const size_t urlLen = strlcpy(_rel.assetUrl, rawUrl, sizeof(_rel.assetUrl));
     strlcpy(_rel.updatedAt, pick["updated_at"] | "", sizeof(_rel.updatedAt));
-    snprintf(_rel.assetId, sizeof(_rel.assetId), "%lu", (unsigned long)(pick["id"] | 0UL));
+    const uint64_t assetIdNum = pick["id"] | (uint64_t)0ULL;
+    snprintf(_rel.assetId, sizeof(_rel.assetId), "%llu", (unsigned long long)assetIdNum);
     _rel.size = pick["size"] | 0UL;
-    if (!_rel.assetUrl[0]) { finishCheck(false, "asset URL missing or too long"); return false; }
+    if (!rawUrl[0] || urlLen >= sizeof(_rel.assetUrl) ||
+        strncasecmp(_rel.assetUrl, "https://", 8) != 0) {
+        _rel.assetUrl[0] = '\0';
+        finishCheck(false, "asset URL missing, non-HTTPS, or too long");
+        return false;
+    }
 
     String instId, instUp;
     loadInstalledMarker(channel, instId, instUp);

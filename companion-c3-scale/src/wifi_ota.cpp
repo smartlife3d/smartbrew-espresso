@@ -141,8 +141,8 @@ static void otaTask(void* /*arg*/) {
     strncpy(s_detail, "joining AP", sizeof(s_detail) - 1);
     Serial.printf("[ota] joining \"%s\" as %s ...\n", s_ssid, hostname);
 
-    const uint32_t deadline = millis() + OTA_CONNECT_TIMEOUT_MS;
-    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - deadline) < OTA_CONNECT_TIMEOUT_MS) {
+    const uint32_t startMs = millis();
+    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < OTA_CONNECT_TIMEOUT_MS) {
         delay(100);
     }
 

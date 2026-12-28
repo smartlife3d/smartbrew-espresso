@@ -5,7 +5,8 @@
 //  SAFETY INVARIANTS:
 //    1. Gate level is driven HIGH exclusively by the validated zero-cross ISR during commutation.
 //       Task context (watchdog and forceGateOff) may force the gate LOW.
-//    2. Integer-only inside the ISR: no FPU instructions, no float math, no locks/mutexes/logging.
+//    2. Integer-only inside the ISR: no FPU instructions, no float math, no blocking mutexes or
+//       logging; uses a brief IRAM-safe spinlock (_gateMux) shared with task-context gate cuts.
 //    3. At each zero crossing, the gate level for the coming half-cycle is written directly (HIGH
 //       for conduct, LOW for skip). No esp_timer servo is needed.
 //    4. The missing-pulse watchdog in the 100 Hz control task forces the gate LOW if AC stops.
@@ -51,7 +52,7 @@ void PsmDimmer::begin() {
 
     _mode.store((uint8_t)PsmMode::PASSIVE);
     _dutyPct.store(0);
-    _mainsHz.store(50);
+    _mainsHz.store(g_config.cfg().mainsMode == MAINS_60HZ ? 60 : 50);
 
     arm();
 }
@@ -59,23 +60,33 @@ void PsmDimmer::begin() {
 // -------------------------------------------------------------------------------------------------
 // arm / disarm
 // -------------------------------------------------------------------------------------------------
-void PsmDimmer::arm() {
-    if (_armed.load(std::memory_order_relaxed)) return;
+void PsmDimmer::arm(bool startInhibited) {
+    if (_armed.load(std::memory_order_relaxed)) {
+        if (startInhibited) forceGateOff();
+        return;
+    }
 
+    portENTER_CRITICAL(&_gateMux);
     _mode.store((uint8_t)PsmMode::PASSIVE, std::memory_order_relaxed);
     _dutyPct.store(0, std::memory_order_relaxed);
     _bresenham = 0;
     _halfPhase = 0;
     _prevPulseUs = 0;
     _burstSeq = 0;
+    _burstFirstUs.store(0, std::memory_order_relaxed);
     _fireCurrentCycle = false;
     _acPowerPresent.store(0, std::memory_order_relaxed);
     _brewConfirmed.store(0, std::memory_order_relaxed);
     _missedCount.store(0, std::memory_order_relaxed);
+    _ctrlHeartbeatUs = 0;
+    _ctrlHbExpired   = true;
 
-    _forceOff.store(false, std::memory_order_relaxed);
+    _forceOff.store(startInhibited, std::memory_order_relaxed);
     _lastPeriodUs.store(0, std::memory_order_relaxed);
-    digitalWrite(PIN_PSM_GATE, LOW);
+    _lastPulseUs.store(0, std::memory_order_relaxed);
+    _armedSinceUs = 0;
+    gpio_set_level((gpio_num_t)PIN_PSM_GATE, 0);
+    portEXIT_CRITICAL(&_gateMux);
 
 #if CONFIG_FREERTOS_UNICORE
     attachZcIsr(nullptr);
@@ -90,34 +101,60 @@ void PsmDimmer::arm() {
                 (int)kZcIsrCore, (int)xPortGetCoreID());
     }
 #endif
-    _armed.store(true, std::memory_order_relaxed);
+    const int64_t nowUs = esp_timer_get_time();
+    portENTER_CRITICAL(&_gateMux);
+    _armedSinceUs = (nowUs > 0) ? nowUs : 1LL;
+    _armed.store(true, std::memory_order_release);
+    portEXIT_CRITICAL(&_gateMux);
 
-    SB_LOGI("Power stage armed (direct half-cycle drive, passive passthrough when AC detected)");
+    SB_LOGI("Power stage armed (%s)",
+            startInhibited ? "gate inhibited pending control-task authorization"
+                           : "direct half-cycle drive, passive passthrough when AC detected");
 }
 
 void PsmDimmer::disarm() {
-    if (!_armed.exchange(false)) {
-        digitalWrite(PIN_PSM_GATE, LOW);
+    portENTER_CRITICAL(&_gateMux);
+    const bool wasArmed = _armed.exchange(false, std::memory_order_acq_rel);
+    _armedSinceUs = 0;
+    _forceOff.store(true, std::memory_order_relaxed);
+    _dutyPct.store(0, std::memory_order_relaxed);
+    _bresenham.store(0, std::memory_order_relaxed);
+    _fireCurrentCycle.store(false, std::memory_order_relaxed);
+    _ctrlHeartbeatUs = 0;
+    _ctrlHbExpired   = true;
+    gpio_set_level((gpio_num_t)PIN_PSM_GATE, 0);
+    portEXIT_CRITICAL(&_gateMux);
+
+    if (!wasArmed) {
         return;
     }
     detachInterrupt(digitalPinToInterrupt(PIN_ZC_IN));
 
-    _forceOff.store(true, std::memory_order_relaxed);
-    _dutyPct.store(0, std::memory_order_relaxed);
-    _bresenham.store(0, std::memory_order_relaxed);
-    _fireCurrentCycle.store(false, std::memory_order_relaxed);
-    digitalWrite(PIN_PSM_GATE, LOW);
-
     SB_LOGW("PSM DISARMED - gate forced LOW, ZC ISR detached.");
+}
+
+bool PsmDimmer::acObservationValid() const {
+    if (!_armed.load(std::memory_order_acquire)) return false;
+    if (_acPowerPresent.load(std::memory_order_acquire) != 0) return true;
+    portENTER_CRITICAL(&_gateMux);
+    const int64_t armedUs = _armedSinceUs;
+    portEXIT_CRITICAL(&_gateMux);
+    if (armedUs <= 0) return false;
+    // Wait at least 2 * ZC_MISSING_TIMEOUT_US (70 ms, > 6 half-cycles at 50 Hz) after re-arming
+    // before trusting zero edges as genuine AC absence.
+    const int64_t elapsedUs = esp_timer_get_time() - armedUs;
+    return elapsedUs >= (int64_t)(ZC_MISSING_TIMEOUT_US * 2UL);
 }
 
 void PsmDimmer::forceGateOff() {
     // Immediate authoritative water cut. Sets _forceOff so ISR holds gate LOW in ALL modes (including PASSIVE).
+    portENTER_CRITICAL(&_gateMux);
     _forceOff.store(true, std::memory_order_relaxed);
     _dutyPct.store(0, std::memory_order_relaxed);
     _bresenham.store(0, std::memory_order_relaxed);
     _fireCurrentCycle.store(false, std::memory_order_relaxed);
-    digitalWrite(PIN_PSM_GATE, LOW);
+    gpio_set_level((gpio_num_t)PIN_PSM_GATE, 0);
+    portEXIT_CRITICAL(&_gateMux);
 }
 
 void PsmDimmer::releaseGate() {
@@ -152,7 +189,7 @@ uint32_t PsmDimmer::gateHoldUs() const {
 void IRAM_ATTR PsmDimmer::zcIsrTrampoline() {
     PsmDimmer* self = s_instance;
     if (!self) return;
-    self->onZeroCross((uint32_t)esp_timer_get_time());
+    self->onZeroCross(esp_timer_get_time());
 }
 
 static inline void IRAM_ATTR gateWrite(uint8_t pin, bool high) {
@@ -160,11 +197,15 @@ static inline void IRAM_ATTR gateWrite(uint8_t pin, bool high) {
     else      gpio_set_level((gpio_num_t)pin, 0);
 }
 
-void IRAM_ATTR PsmDimmer::onZeroCross(uint32_t nowUs) {
+void IRAM_ATTR PsmDimmer::onZeroCross(int64_t nowUs64) {
+    const uint32_t nowUs = (uint32_t)nowUs64;
+    portENTER_CRITICAL_ISR(&_gateMux);
+
     // ---- 1. Glitch rejection -----------------------------------------------------------------
     const uint32_t dt = nowUs - _prevPulseUs;
     if (_prevPulseUs != 0 && dt < (uint32_t)ZC_GLITCH_US) {
         _glitchCount.fetch_add(1, std::memory_order_relaxed);
+        portEXIT_CRITICAL_ISR(&_gateMux);
         return;
     }
 
@@ -228,6 +269,7 @@ void IRAM_ATTR PsmDimmer::onZeroCross(uint32_t nowUs) {
         _bresenham.store(0, std::memory_order_relaxed);
         _fireCurrentCycle.store(false, std::memory_order_relaxed);
         gateWrite(PIN_PSM_GATE, false);
+        portEXIT_CRITICAL_ISR(&_gateMux);
         return;
     }
 
@@ -236,14 +278,23 @@ void IRAM_ATTR PsmDimmer::onZeroCross(uint32_t nowUs) {
         _bresenham.store(0, std::memory_order_relaxed);
         _fireCurrentCycle.store(true, std::memory_order_relaxed);
         gateWrite(PIN_PSM_GATE, true);
+        portEXIT_CRITICAL_ISR(&_gateMux);
         return;
     }
 
-    // PROFILE mode: require 4-pulse ZC handshake before firing
-    if (!_brewConfirmed.load(std::memory_order_relaxed)) {
+    // PROFILE mode: require 4-pulse ZC handshake and fresh control-task heartbeat before firing.
+    // Expiry is latched fail-closed until feedControlHeartbeat() publishes a new 64-bit timestamp.
+    const int64_t hbAge = nowUs64 - _ctrlHeartbeatUs;
+    if (!_brewConfirmed.load(std::memory_order_relaxed) ||
+        _ctrlHbExpired || _ctrlHeartbeatUs <= 0 ||
+        hbAge < 0 || hbAge > CTRL_HEARTBEAT_TIMEOUT_US) {
+        if (_ctrlHeartbeatUs > 0 && (hbAge < 0 || hbAge > CTRL_HEARTBEAT_TIMEOUT_US)) {
+            _ctrlHbExpired = true;
+        }
         _bresenham.store(0, std::memory_order_relaxed);
         _fireCurrentCycle.store(false, std::memory_order_relaxed);
         gateWrite(PIN_PSM_GATE, false);
+        portEXIT_CRITICAL_ISR(&_gateMux);
         return;
     }
 
@@ -269,15 +320,30 @@ void IRAM_ATTR PsmDimmer::onZeroCross(uint32_t nowUs) {
 
     // Drive gate directly for this half-cycle
     gateWrite(PIN_PSM_GATE, _fireCurrentCycle.load(std::memory_order_relaxed));
+    portEXIT_CRITICAL_ISR(&_gateMux);
+}
+
+void PsmDimmer::feedControlHeartbeat() {
+    const int64_t nowUs = esp_timer_get_time();
+    portENTER_CRITICAL(&_gateMux);
+    _ctrlHeartbeatUs = (nowUs > 0) ? nowUs : 1LL;
+    _ctrlHbExpired   = false;
+    portEXIT_CRITICAL(&_gateMux);
 }
 
 // -------------------------------------------------------------------------------------------------
 // Missing-pulse watchdog & deferred event logging (serviced from the 100 Hz control task)
 // -------------------------------------------------------------------------------------------------
 void PsmDimmer::tickWatchdog() {
-    // Task context: refresh the ISR-visible snapshot of the auto-detect setting. The ISR must not
-    // dereference the live config struct while Core 0 may be writing it.
-    setMainsAutoDetect(g_config.cfg().mainsMode == MAINS_AUTO);
+    // Task context: refresh the ISR-visible snapshot of the auto-detect setting and honor
+    // user-locked 50/60 Hz selections (when auto-detect is off, onZeroCross() does not update _mainsHz).
+    const uint8_t mainsMode = g_config.cfg().mainsMode;
+    setMainsAutoDetect(mainsMode == MAINS_AUTO);
+    if (mainsMode == MAINS_50HZ) {
+        _mainsHz.store(50, std::memory_order_relaxed);
+    } else if (mainsMode == MAINS_60HZ) {
+        _mainsHz.store(60, std::memory_order_relaxed);
+    }
 
     // Rolling noise window. Each slot holds the lifetime counters as they were when the slot was
     // last written; the oldest slot is ZC_NOISE_WINDOW_MS old, so "now minus oldest" is the count
@@ -302,20 +368,29 @@ void PsmDimmer::tickWatchdog() {
         SB_LOGI("Mains detected: %uHz", (unsigned)detected);
     }
 
-    const uint32_t now   = (uint32_t)esp_timer_get_time();
-    const uint32_t last  = _lastPulseUs.load(std::memory_order_relaxed);
-    const bool     have  = _acPowerPresent.load(std::memory_order_relaxed) != 0;
-
-    if (have && last != 0 && (now - last) > (uint32_t)ZC_MISSING_TIMEOUT_US) {
+    // Evaluate and clear missing-pulse state atomically with onZeroCross() under _gateMux so an
+    // arriving ZC edge cannot race the timestamp snapshot or be overwritten by a stale timeout.
+    bool timedOut = false;
+    bool expected = true;
+    portENTER_CRITICAL(&_gateMux);
+    const bool     have = _acPowerPresent.load(std::memory_order_relaxed) != 0;
+    const uint32_t last = _lastPulseUs.load(std::memory_order_relaxed);
+    const uint32_t now  = (uint32_t)esp_timer_get_time();
+    if (have && last != 0 && (int32_t)(now - last) > (int32_t)ZC_MISSING_TIMEOUT_US) {
         _acPowerPresent.store(0, std::memory_order_relaxed);
         _brewConfirmed.store(0, std::memory_order_relaxed);
-        const bool expected = _acLossExpected.load(std::memory_order_relaxed);
+        expected = _acLossExpected.load(std::memory_order_relaxed);
         if (!expected) _missedCount.fetch_add(1, std::memory_order_relaxed);
         _burstSeq.store(0, std::memory_order_relaxed);
         _burstFirstUs.store(0, std::memory_order_relaxed);
         _bresenham.store(0, std::memory_order_relaxed);
         _fireCurrentCycle.store(false, std::memory_order_relaxed);
         gateWrite(PIN_PSM_GATE, false);
+        timedOut = true;
+    }
+    portEXIT_CRITICAL(&_gateMux);
+
+    if (timedOut) {
         if (expected) {
             // The pump power went away as it should (after a stop, a flush, or a shot the machine
             // ran itself). Nothing to warn about.

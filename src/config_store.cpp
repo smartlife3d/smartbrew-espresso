@@ -183,20 +183,38 @@ void ConfigStore::load() {
         }
     }
 
+    // Enum / index range validation (guards NVS corruption and hand-edited JSON)
+    if (_cfg.pumpModel >= PUMP_MODEL_COUNT)     _cfg.pumpModel   = PUMP_ULKA_EX5;
+    if (_cfg.sensorRange >= SENSOR_RANGE_COUNT) _cfg.sensorRange = SENSOR_1_2MPA;
+    if (_cfg.mainsMode >= MAINS_MODE_COUNT)     _cfg.mainsMode   = MAINS_AUTO;
+    if (_cfg.useAds1115 > 2)                    _cfg.useAds1115  = 0;
+
+    // Pressure calibration bounds: derived from documented 0.5-4.5 V transducer + 10k/20k divider
+    // and 3050 mV electrical over-range threshold so miscalibration cannot blind over-pressure cutoff.
+    if (!sbSensorCalValid(_cfg.sensorZeroMv, _cfg.sensorFsMv, _cfg.sensorRange, _cfg.maxSafetyPressureBar)) {
+        SB_LOGW("Invalid pressure calibration (zero=%.2f mV, fs=%.2f mV) - resetting to defaults",
+                _cfg.sensorZeroMv, _cfg.sensorFsMv);
+        _cfg.sensorZeroMv = 500.0f / 1.5f;
+        _cfg.sensorFsMv   = 4500.0f / 1.5f;
+    }
+
     // Range validation
-    _cfg.emaAlpha = constrain(_cfg.emaAlpha, 0.01f, 1.0f);
+    _cfg.emaAlpha = isfinite(_cfg.emaAlpha) ? constrain(_cfg.emaAlpha, 0.01f, 1.0f) : 0.25f;
     _cfg.buttonPulseMs = constrain(_cfg.buttonPulseMs, (uint16_t)20, (uint16_t)2000);
     _cfg.buttonAckTimeoutMs = constrain(_cfg.buttonAckTimeoutMs, (uint16_t)200, (uint16_t)3000);
     _cfg.buttonMinRetriggerMs = constrain(_cfg.buttonMinRetriggerMs, (uint16_t)100, (uint16_t)2000);
-    _cfg.scaleLagSec = constrain(_cfg.scaleLagSec, 0.0f, 3.0f);
+    _cfg.scaleLagSec = isfinite(_cfg.scaleLagSec) ? constrain(_cfg.scaleLagSec, 0.0f, 3.0f) : 0.6f;
     _cfg.scaleLockoutSec = constrain(_cfg.scaleLockoutSec, (uint8_t)0, (uint8_t)30);
     _cfg.preInfusionProtectSec = constrain(_cfg.preInfusionProtectSec, (uint16_t)0, (uint16_t)30);
     if (_cfg.ledBrightness > 100) _cfg.ledBrightness = 10;
     if (_cfg.topologyTimeoutSec < 10 || _cfg.topologyTimeoutSec > 3600) _cfg.topologyTimeoutSec = 120;
-    _cfg.minSensorMv = constrain(_cfg.minSensorMv, 50.0f, 1000.0f);
-    _cfg.kp = constrain(_cfg.kp, 0.0f, 50.0f);
-    _cfg.ki = constrain(_cfg.ki, 0.0f, 50.0f);
-    _cfg.kd = constrain(_cfg.kd, 0.0f, 50.0f);
+    const float maxOpenWireMv = (_cfg.sensorZeroMv > 70.0f) ? (_cfg.sensorZeroMv - 20.0f) : 50.0f;
+    _cfg.minSensorMv = isfinite(_cfg.minSensorMv)
+                     ? constrain(_cfg.minSensorMv, 50.0f, maxOpenWireMv)
+                     : (200.0f / 1.5f);
+    _cfg.kp = isfinite(_cfg.kp) ? constrain(_cfg.kp, 0.0f, 50.0f) : 0.0f;
+    _cfg.ki = isfinite(_cfg.ki) ? constrain(_cfg.ki, 0.0f, 50.0f) : 0.0f;
+    _cfg.kd = isfinite(_cfg.kd) ? constrain(_cfg.kd, 0.0f, 50.0f) : 0.0f;
     if (!(_cfg.complianceMlPerBar >= 0.0f && _cfg.complianceMlPerBar <= 10.0f))
         _cfg.complianceMlPerBar = 1.5f;
     // 0 means "use the preset"; anything else must be a believable curve shape.
@@ -212,12 +230,13 @@ void ConfigStore::load() {
     _cfg.ledMode = (_cfg.ledMode > 1) ? LED_MODE_DEFAULT : _cfg.ledMode;
 
     // Self-heal: make sure the derived limits always agree with the sensor range.
-    if (_cfg.maxSafetyPressureBar <= 0.05f) {
-        _cfg.maxSafetyPressureBar = SB_PRESSURE_SAFETY[_cfg.sensorRange];
+    const float maxSafety = SB_PRESSURE_SAFETY[_cfg.sensorRange];
+    if (!isfinite(_cfg.maxSafetyPressureBar) || _cfg.maxSafetyPressureBar <= 0.05f) {
+        _cfg.maxSafetyPressureBar = maxSafety;
     } else {
-        _cfg.maxSafetyPressureBar = constrain(_cfg.maxSafetyPressureBar, 1.0f, 20.0f);
+        _cfg.maxSafetyPressureBar = constrain(_cfg.maxSafetyPressureBar, 1.0f, maxSafety);
     }
-    if (_cfg.loopDt <= 0.0f) _cfg.loopDt = 1.0f / (float)CONTROL_HZ;
+    if (!isfinite(_cfg.loopDt) || _cfg.loopDt <= 0.0f) _cfg.loopDt = 1.0f / (float)CONTROL_HZ;
 
     bool migratedHostname = false;
     if (_cfg.mcuHostname[0] == '\0' || strcmp(_cfg.mcuHostname, "brew-mcu") == 0) {

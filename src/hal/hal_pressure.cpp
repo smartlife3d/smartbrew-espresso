@@ -3,6 +3,9 @@
 // =================================================================================================
 
 #include "hal_pressure.h"
+#include "hal_psm.h"
+#include "brew_controller.h"
+#include "network/ota_service.h"
 #include "logger.h"
 #include "pins.h"
 
@@ -38,9 +41,15 @@ void PressureSensor::begin() {
         probeAds1115();
     }
 
+    if (_adsOk && !configureAdsForFastReads()) {
+        SB_LOGE("ADS1115 config write failed - treating ADS1115 initialization as failed");
+        _adsOk = false;
+    }
+
     if (_adsOk) {
-        configureAdsForFastReads();
         _source = PressureSource::ADS1115;
+        _adsLastGoodMs = millis();
+        _adsLastGoodValid = true;
         SB_LOGI("Pressure source: ADS1115 @0x%02X (continuous mode, GAIN_ONE +/-4.096V)",
                 _adsAddr);
         // Firmware before 1.4.1 scaled ADS1115 codes at 0.25 mV instead of 0.125 mV, so a zero
@@ -53,21 +62,26 @@ void PressureSensor::begin() {
                     "calibrated with an older firmware, run the zero calibration again (Settings -> "
                     "Tools) with the line at atmospheric pressure.", c.sensorZeroMv);
         }
+    } else if (c.useAds1115 == 1) {
+        _source = PressureSource::NONE;
+        SB_LOGE("ADS1115 forced (useAds1115=1) but not found on I2C - not falling back to internal ADC");
     } else {
         analogSetPinAttenuation(PIN_ADC_FALLBACK, ADC_11db);   // full 0..3100 mV range on the S3
         _source = PressureSource::ADC1_INTERNAL;
         SB_LOGI("Pressure source: internal ADC, oversampled");
     }
 
-    // Seed the filter with the real resting pressure so the UI does not ramp from 0 on boot.
-    for (int i = 0; i < 16; ++i) {
-        serviceFast();
-        delay(2);
+    if (_source != PressureSource::NONE) {
+        // Seed the filter with the real resting pressure so the UI does not ramp from 0 on boot.
+        for (int i = 0; i < 16; ++i) {
+            serviceFast();
+            delay(2);
+        }
+        _filteredBar  = mvToBar(_lastMv);
+        _filterPrimed = true;
+        SB_LOGI("Pressure baseline: %.3f V -> %.2f bar (zero=%.1f mV, fs=%.1f mV)",
+                _lastMv / 1000.0f, _filteredBar, c.sensorZeroMv, c.sensorFsMv);
     }
-    _filteredBar  = mvToBar(_lastMv);
-    _filterPrimed = true;
-    SB_LOGI("Pressure baseline: %.3f V -> %.2f bar (zero=%.1f mV, fs=%.1f mV)",
-            _lastMv / 1000.0f, _filteredBar, c.sensorZeroMv, c.sensorFsMv);
 }
 
 const char* PressureSensor::sourceName() const {
@@ -98,7 +112,7 @@ bool PressureSensor::probeAds1115() {
     // Probe at 100 kHz. The breakout's own pull-ups (often 10 kOhm) and the wire length decide how
     // fast the bus can go; 400 kHz failed on a real build where 100 kHz worked.
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 100000);
-    Wire.setTimeOut(50);
+    Wire.setTimeOut(ADS_I2C_TIMEOUT_MS);
     // Try every legal ADS1115 address so the user can straddle ADDR high or low.
     // ADDR pin -> GND = 0x48, VDD = 0x49, SDA = 0x4A, SCL = 0x4B
     const uint8_t candidates[4] = {0x48, 0x49, 0x4A, 0x4B};
@@ -141,7 +155,7 @@ bool PressureSensor::probeAds1115() {
             "ADC. Run `i2c` on the console to check the bus.", PIN_I2C_SDA, PIN_I2C_SCL);
     return false;
 }
-void PressureSensor::configureAdsForFastReads() {
+bool PressureSensor::configureAdsForFastReads() {
     // Continuous mode, AIN0 vs GND, GAIN_ONE (+/-4.096 V), DR=111, COMP_QUE = 00.
     const uint16_t cfg = 0x42E0;
     _adsConfig = cfg;
@@ -152,7 +166,9 @@ void PressureSensor::configureAdsForFastReads() {
     Wire.write((uint8_t)(cfg & 0xFF));
     if (Wire.endTransmission() != 0) {
         SB_LOGE("ADS1115 config write failed");
+        return false;
     }
+    return true;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -163,20 +179,56 @@ void PressureSensor::serviceFast() {
         const float jitter = (rand() % 2001 - 1000) / 1000.0f * _simNoise;   // +/- _simNoise mV
         const float bar    = _simBar;
         _lastMv     = barToMv(bar) + jitter;
+        _lastMvAtomic.store(_lastMv, std::memory_order_relaxed);
         _lastRawBar = mvToBar(_lastMv);
+        _rawSampleCount.fetch_add(1, std::memory_order_release);
         return;
     }
 
     switch (_source) {
         case PressureSource::ADS1115: {
+            bool ok = false;
             if (_i2cMutex && xSemaphoreTake(_i2cMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
                 Wire.beginTransmission(_adsAddr);
                 Wire.write(ADS_REG_CONV);
                 if (Wire.endTransmission(false) == 0 && Wire.requestFrom(_adsAddr, (uint8_t)2) == 2) {
                     const int16_t code = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
                     _lastMv = (float)code * _adsMvPerCode;   // GAIN_ONE: 4096 mV / 32768 = 0.125 mV/LSB
+                    _lastMvAtomic.store(_lastMv, std::memory_order_relaxed);
+                    _rawSampleCount.fetch_add(1, std::memory_order_release);
+                    ok = true;
                 }
                 xSemaphoreGive(_i2cMutex);
+            }
+            const uint32_t nowMs = millis();
+            if (ok) {
+                if (_adsFault.load(std::memory_order_relaxed)) {
+                    SB_LOGI("ADS1115 I2C communication recovered");
+                    _filterPrimed = false;
+                }
+                _adsConsecFails   = 0;
+                _adsLastGoodMs    = nowMs;
+                _adsLastGoodValid = true;
+                _adsFault.store(false, std::memory_order_relaxed);
+            } else {
+                if (_adsConsecFails < ADS_FAIL_LIMIT) {
+                    _adsConsecFails++;
+                }
+                const bool timedOut = _adsLastGoodValid &&
+                                      ((uint32_t)(nowMs - _adsLastGoodMs) >= ADS_TIMEOUT_MS);
+                if ((_adsConsecFails >= ADS_FAIL_LIMIT || timedOut) &&
+                    !_adsFault.load(std::memory_order_relaxed)) {
+                    _adsFault.store(true, std::memory_order_relaxed);
+                    _lastMv = 0.0f;
+                    _lastMvAtomic.store(0.0f, std::memory_order_relaxed);
+                    _lastRawBar = 0.0f;
+                    _filteredBar = 0.0f;
+                    SB_LOGE("ADS1115 I2C dropout (%u consecutive fails, %lu ms since last sample) - "
+                            "pressure invalidated",
+                            (unsigned)_adsConsecFails,
+                            (unsigned long)(_adsLastGoodValid ? (uint32_t)(nowMs - _adsLastGoodMs) : 0UL));
+                }
+                return;
             }
             break;
         }
@@ -193,6 +245,8 @@ void PressureSensor::serviceFast() {
                 // Alpha = 0.15 gives ~65 ms time constant at 100 Hz, removing remaining ripple
                 _lastMv = 0.15f * rawMv + 0.85f * _lastMv;
             }
+            _lastMvAtomic.store(_lastMv, std::memory_order_relaxed);
+            _rawSampleCount.fetch_add(1, std::memory_order_release);
             break;
         }
         default:
@@ -208,7 +262,14 @@ float PressureSensor::readAdc1Mv()     { serviceFast(); return _lastMv; }
 // 100 Hz decimated + EMA-filtered sample (docs/Architecture.md)
 // -------------------------------------------------------------------------------------------------
 float PressureSensor::sampleBar() {
+    if (_reprimeRequested.exchange(false, std::memory_order_acquire)) {
+        _filterPrimed = false;
+    }
     serviceFast();
+    if (isCommFault()) {
+        _filteredBar = 0.0f;
+        return 0.0f;
+    }
 
     const SystemConfig& c = g_config.cfg();
     const float alpha = c.emaAlpha;
@@ -228,23 +289,27 @@ float PressureSensor::sampleBar() {
 float PressureSensor::mvToBar(float nodeMv) const {
     const SystemConfig& c = g_config.cfg();
     const float span = c.sensorFsMv - c.sensorZeroMv;
-    if (fabsf(span) < 1.0f) return 0.0f;
-    const float bar = (nodeMv - c.sensorZeroMv) / span * SB_PRESSURE_FS[c.sensorRange];
+    if (!isfinite(span) || span < 1.0f) return 0.0f;
+    const float bar = (nodeMv - c.sensorZeroMv) / span * g_config.pressureFsBar();
     return bar > 0.0f ? bar : 0.0f;
 }
 
 float PressureSensor::barToMv(float bar) const {
     const SystemConfig& c = g_config.cfg();
     const float span = c.sensorFsMv - c.sensorZeroMv;
-    const float b   = bar < 0.0f ? 0.0f : (bar > SB_PRESSURE_FS[c.sensorRange]
-                                            ? SB_PRESSURE_FS[c.sensorRange] : bar);
-    return c.sensorZeroMv + (b / SB_PRESSURE_FS[c.sensorRange]) * span;
+    const float fsBar = g_config.pressureFsBar();
+    const float b   = bar < 0.0f ? 0.0f : (bar > fsBar ? fsBar : bar);
+    return c.sensorZeroMv + (b / fsBar) * span;
 }
 
 // -------------------------------------------------------------------------------------------------
 // Simulator
 // -------------------------------------------------------------------------------------------------
 void PressureSensor::setSimulator(bool enable) {
+    if (enable && (!g_brew.simulationMode() || !g_psm.isGateForcedOff() || g_ota.isBusy())) {
+        SB_LOGW("Pressure simulator refused: controller simulation not active or gate not inhibited");
+        return;
+    }
     _simEnabled = enable;
     if (enable) {
         _simNoise = 25.0f;    // +/- 25 mV of synthetic breadboard-style noise
@@ -256,60 +321,298 @@ void PressureSensor::setSimulator(bool enable) {
     }
 }
 
+bool PressureSensor::setSimBar(float bar) {
+    if (!_simEnabled || !g_brew.simulationMode() || g_ota.isBusy() || !isfinite(bar)) {
+        SB_LOGW("Simulated pressure injection refused: controller simulation not active");
+        return false;
+    }
+    _simBar = bar < 0.0f ? 0.0f : bar;
+    return true;
+}
+
 // -------------------------------------------------------------------------------------------------
 // Zero-pressure calibration (docs/API.md `POST /api/v1/calibrate/zero`)
 // -------------------------------------------------------------------------------------------------
+bool PressureSensor::tryLockForConfigUpdate() {
+    portENTER_CRITICAL(&_calMux);
+    if (_calState.load(std::memory_order_acquire) == CalState::RUNNING || _configEditActive) {
+        portEXIT_CRITICAL(&_calMux);
+        return false;
+    }
+    _configEditActive = true;
+    portEXIT_CRITICAL(&_calMux);
+    return true;
+}
+
+void PressureSensor::unlockAfterConfigUpdate() {
+    portENTER_CRITICAL(&_calMux);
+    _configEditActive = false;
+    portEXIT_CRITICAL(&_calMux);
+}
+
+bool PressureSensor::applyPressureConfigSync(const PressureConfigUpdate& upd, uint32_t timeoutMs) {
+    // Caller must hold tryLockForConfigUpdate() so only one staged update exists at a time
+    // and zero calibration is excluded.
+    if (!sbSensorCalValid(upd.sensorZeroMv, upd.sensorFsMv, upd.sensorRange, upd.maxSafetyPressureBar)) {
+        return false;
+    }
+    uint8_t expectedIdle = 0U;
+    if (!_pendingCfgStatus.compare_exchange_strong(expectedIdle, 4U, std::memory_order_acq_rel)) {
+        return false;
+    }
+    _pendingCfg = upd;
+    _pendingCfgStatus.store(1U, std::memory_order_release);
+
+    const uint32_t startMs = millis();
+    uint8_t status = 1U;
+    while (((status = _pendingCfgStatus.load(std::memory_order_acquire)) == 1U || status == 4U) &&
+           (uint32_t)(millis() - startMs) < timeoutMs) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (status == 1U) {
+        uint8_t expected = 1U;
+        if (_pendingCfgStatus.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel)) {
+            status = 0U;
+        } else {
+            while ((status = _pendingCfgStatus.load(std::memory_order_acquire)) == 4U) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+            _pendingCfgStatus.store(0U, std::memory_order_release);
+        }
+    } else {
+        while (status == 4U) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            status = _pendingCfgStatus.load(std::memory_order_acquire);
+        }
+        _pendingCfgStatus.store(0U, std::memory_order_release);
+    }
+    return status == 2U;
+}
+
+void PressureSensor::commitPendingConfigUpdate(bool allowCommit) {
+    uint8_t expected = 1U;
+    if (!_pendingCfgStatus.compare_exchange_strong(expected, 4U, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!allowCommit) {
+        _pendingCfgStatus.store(3U, std::memory_order_release);
+        return;
+    }
+    const PressureConfigUpdate upd = _pendingCfg;
+    const uint8_t range = (upd.sensorRange < SENSOR_RANGE_COUNT) ? upd.sensorRange : (uint8_t)SENSOR_1_2MPA;
+    const float maxSafety = SB_PRESSURE_SAFETY[range];
+    const float safety = (!isfinite(upd.maxSafetyPressureBar) || upd.maxSafetyPressureBar <= 0.05f)
+                       ? maxSafety
+                       : constrain(upd.maxSafetyPressureBar, 1.0f, maxSafety);
+    if (!sbSensorCalValid(upd.sensorZeroMv, upd.sensorFsMv, range, safety)) {
+        _pendingCfgStatus.store(3U, std::memory_order_release);
+        return;
+    }
+    SystemConfig& cur = g_config.cfg();
+    const bool calChanged = (cur.sensorRange != range) ||
+                            (cur.sensorZeroMv != upd.sensorZeroMv) ||
+                            (cur.sensorFsMv != upd.sensorFsMv);
+    cur.sensorRange          = range;
+    cur.sensorZeroMv         = upd.sensorZeroMv;
+    cur.sensorFsMv           = upd.sensorFsMv;
+    cur.maxSafetyPressureBar = safety;
+    if (isfinite(upd.emaAlpha)) {
+        cur.emaAlpha = constrain(upd.emaAlpha, 0.01f, 1.0f);
+    }
+    const float maxOpenWireMv = (cur.sensorZeroMv > 70.0f) ? (cur.sensorZeroMv - 20.0f) : 50.0f;
+    if (isfinite(upd.minSensorMv)) {
+        cur.minSensorMv = constrain(upd.minSensorMv, 50.0f, maxOpenWireMv);
+    } else if (!isfinite(cur.minSensorMv) || cur.minSensorMv < 50.0f || cur.minSensorMv > maxOpenWireMv) {
+        cur.minSensorMv = (200.0f / 1.5f) <= maxOpenWireMv ? (200.0f / 1.5f) : maxOpenWireMv;
+    }
+    if (calChanged) {
+        _filterPrimed = false;
+    }
+    _pendingCfgStatus.store(2U, std::memory_order_release);
+}
+
+void PressureSensor::commitPendingZeroCal(bool allowCommit) {
+    // Atomically claim the pending handoff (1=PENDING -> 4=COMMITTING) so Core 0's timeout path
+    // can never race or overwrite an in-flight Core 1 commit.
+    uint8_t expected = 1U;
+    if (!_pendingZeroStatus.compare_exchange_strong(expected, 4U, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!allowCommit) {
+        _pendingZeroStatus.store(3U, std::memory_order_release);
+        return;
+    }
+    const float avgMv = _pendingZeroMv.load(std::memory_order_relaxed);
+    SystemConfig& cur = g_config.cfg();
+    if (!sbSensorCalValid(avgMv, cur.sensorFsMv, cur.sensorRange, cur.maxSafetyPressureBar)) {
+        _pendingZeroStatus.store(3U, std::memory_order_release);
+        return;
+    }
+    cur.sensorZeroMv = avgMv;
+    // Keep open-wire threshold strictly below the newly calibrated zero so a previously valid
+    // minSensorMv cannot reclassify a healthy resting sensor as open-wire.
+    const float maxOpenWireMv = (avgMv > 70.0f) ? (avgMv - 20.0f) : 50.0f;
+    if (!isfinite(cur.minSensorMv) || cur.minSensorMv < 50.0f || cur.minSensorMv > maxOpenWireMv) {
+        cur.minSensorMv = isfinite(cur.minSensorMv)
+                        ? constrain(cur.minSensorMv, 50.0f, maxOpenWireMv)
+                        : ((200.0f / 1.5f) <= maxOpenWireMv ? (200.0f / 1.5f) : maxOpenWireMv);
+    }
+    _filterPrimed = false;
+    _pendingZeroStatus.store(2U, std::memory_order_release);
+}
+
 bool PressureSensor::calibrateZero(uint8_t n) {
     if (_source == PressureSource::NONE) {
         SB_LOGE("Zero calibration impossible: no pressure source");
-        _calState.store(CalState::FAILED, std::memory_order_relaxed);
         strlcpy(_calMsg, "no pressure source", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        return false;
+    }
+    if (_simEnabled || g_brew.simulationMode()) {
+        strlcpy(_calMsg, "simulation active", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        SB_LOGW("Zero calibration rejected: simulation mode is active");
+        return false;
+    }
+    if (g_brew.state() != BrewState::IDLE || g_psm.acPowerPresent() || g_ota.isBusy()) {
+        strlcpy(_calMsg, "machine busy or pump active", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        SB_LOGW("Zero calibration rejected: machine not idle, mains AC active, or OTA busy");
         return false;
     }
     if (n < 8)   n = 8;
     if (n > 200) n = 200;
 
-    _calState.store(CalState::RUNNING, std::memory_order_relaxed);
+    // Ensure RUNNING state is held under _calMux (handles direct calls as well as startZeroCalibration).
+    portENTER_CRITICAL(&_calMux);
+    if (_configEditActive) {
+        portEXIT_CRITICAL(&_calMux);
+        strlcpy(_calMsg, "config update in progress", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        return false;
+    }
+    _calState.store(CalState::RUNNING, std::memory_order_release);
+    portEXIT_CRITICAL(&_calMux);
     strlcpy(_calMsg, "calibrating", sizeof(_calMsg));
 
-    if (_simEnabled) {
-        SB_LOGW("Zero calibration requested while the simulator is engaged - using live reading anyway.");
-    }
-
+    // Consume samples published by Core 1's 100 Hz control loop rather than calling serviceFast()
+    // from Core 0, avoiding concurrent ADC1/state mutations across cores.
     double sum = 0.0;
     uint32_t got = 0;
-    for (uint8_t i = 0; i < n; ++i) {
+    uint32_t lastSeq = _rawSampleCount.load(std::memory_order_acquire);
+    const uint32_t startMs = millis();
+    const uint32_t maxWaitMs = (uint32_t)n * 40UL + 1000UL;
+    while (got < n) {
         esp_task_wdt_reset();
-        serviceFast();
-        sum += _lastMv;
-        got++;
-        delay(5);
+        if (isCommFault()) {
+            strlcpy(_calMsg, "sensor comm fault", sizeof(_calMsg));
+            _calState.store(CalState::FAILED, std::memory_order_release);
+            SB_LOGE("Zero calibration aborted: ADS1115 I2C comm fault");
+            return false;
+        }
+        if (g_brew.state() != BrewState::IDLE || g_psm.acPowerPresent() ||
+            _simEnabled || g_brew.simulationMode() || g_ota.isBusy()) {
+            strlcpy(_calMsg, "aborted: machine busy or AC active", sizeof(_calMsg));
+            _calState.store(CalState::FAILED, std::memory_order_release);
+            SB_LOGW("Zero calibration aborted: machine state changed, AC appeared, SIM or OTA started");
+            return false;
+        }
+        const uint32_t seq = _rawSampleCount.load(std::memory_order_acquire);
+        if (seq != lastSeq) {
+            lastSeq = seq;
+            sum += _lastMvAtomic.load(std::memory_order_relaxed);
+            got++;
+        } else {
+            if ((uint32_t)(millis() - startMs) > maxWaitMs) break;
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
     }
-    if (!got) {
-        _calState.store(CalState::FAILED, std::memory_order_relaxed);
-        strlcpy(_calMsg, "no samples obtained", sizeof(_calMsg));
+    if (got < 8) {
+        strlcpy(_calMsg, "no fresh samples", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
         return false;
     }
 
     const float avgMv = (float)(sum / (double)got);
-    g_config.cfg().sensorZeroMv = avgMv;
-    _filterPrimed = false;
+    const SystemConfig& cur = g_config.cfg();
+    if (!sbSensorCalValid(avgMv, cur.sensorFsMv, cur.sensorRange, cur.maxSafetyPressureBar)) {
+        snprintf(_calMsg, sizeof(_calMsg), "out of range (%.1f mV)", avgMv);
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        SB_LOGE("Zero-pressure calibration rejected: %.1f mV outside hardware bounds [%.0f..%.0f mV] "
+                "or invalid span (fs=%.1f mV)",
+                avgMv, SB_SENSOR_ZERO_MIN_MV, SB_SENSOR_ZERO_MAX_MV, cur.sensorFsMv);
+        return false;
+    }
+    const float oldZero = cur.sensorZeroMv;
+
+    // Commit live config update exclusively through Core 1's control tick so it can never race
+    // a concurrent brew start or pressure conversion.
+    _pendingZeroMv.store(avgMv, std::memory_order_relaxed);
+    _pendingZeroStatus.store(1U, std::memory_order_release);
+    const uint32_t commitStartMs = millis();
+    uint8_t status = 1U;
+    while (((status = _pendingZeroStatus.load(std::memory_order_acquire)) == 1U || status == 4U) &&
+           (uint32_t)(millis() - commitStartMs) < 300UL) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (status == 1U) {
+        // Atomic cancellation: only cancel if Core 1 has not already claimed (1 -> 4).
+        uint8_t expected = 1U;
+        if (_pendingZeroStatus.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel)) {
+            status = 0U;
+        } else {
+            while ((status = _pendingZeroStatus.load(std::memory_order_acquire)) == 4U) {
+                esp_task_wdt_reset();
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+            _pendingZeroStatus.store(0U, std::memory_order_release);
+        }
+    } else {
+        while (status == 4U) {
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(1));
+            status = _pendingZeroStatus.load(std::memory_order_acquire);
+        }
+        _pendingZeroStatus.store(0U, std::memory_order_release);
+    }
+
+    if (status != 2U) {
+        strlcpy(_calMsg, "commit rejected (machine busy)", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
+        SB_LOGW("Zero calibration commit rejected by control task (status=%u)", (unsigned)status);
+        return false;
+    }
+
     g_config.save();
 
     snprintf(_calMsg, sizeof(_calMsg), "%.1f mV", avgMv);
-    _calState.store(CalState::SUCCESS, std::memory_order_relaxed);
+    _calState.store(CalState::SUCCESS, std::memory_order_release);
 
     SB_LOGI("Zero-pressure calibration: averaged %u samples -> %.2f mV (was %.2f mV) = 0.00 bar",
-            got, avgMv, 0.0f);
+            got, avgMv, oldZero);
     return true;
 }
 
 bool PressureSensor::startZeroCalibration(uint8_t n) {
-    if (_calState.load(std::memory_order_relaxed) == CalState::RUNNING) {
+    if (_simEnabled || g_brew.simulationMode() ||
+        g_brew.state() != BrewState::IDLE || g_psm.acPowerPresent() || g_ota.isBusy()) {
+        SB_LOGW("Zero calibration refused: machine not idle, AC active, SIM or OTA busy");
+        return false;
+    }
+    portENTER_CRITICAL(&_calMux);
+    if (_configEditActive) {
+        portEXIT_CRITICAL(&_calMux);
+        SB_LOGW("Zero calibration refused: configuration update in progress");
+        return false;
+    }
+    if (_calState.load(std::memory_order_acquire) == CalState::RUNNING) {
+        portEXIT_CRITICAL(&_calMux);
         SB_LOGW("Zero calibration already running");
         return false;
     }
-    _calState.store(CalState::RUNNING, std::memory_order_relaxed);
+    _calState.store(CalState::RUNNING, std::memory_order_release);
+    portEXIT_CRITICAL(&_calMux);
     strlcpy(_calMsg, "running", sizeof(_calMsg));
 
     BaseType_t ret = xTaskCreatePinnedToCore([](void* arg) {
@@ -321,8 +624,8 @@ bool PressureSensor::startZeroCalibration(uint8_t n) {
     }, "cal_zero", 4096, (void*)(uintptr_t)n, 1, nullptr, 0);
 
     if (ret != pdPASS) {
-        _calState.store(CalState::FAILED, std::memory_order_relaxed);
         strlcpy(_calMsg, "task spawn failed", sizeof(_calMsg));
+        _calState.store(CalState::FAILED, std::memory_order_release);
         return false;
     }
     return true;

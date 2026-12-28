@@ -19,6 +19,7 @@
 
 #include <Arduino.h>
 #include <atomic>
+#include <freertos/FreeRTOS.h>
 #include "pins.h"
 
 enum class AcState : uint8_t {
@@ -36,8 +37,8 @@ class PsmDimmer {
 public:
     // ---- lifecycle -----------------------------------------------------------------------------
     void begin();
-    void arm();                     // (re)attach the ZC ISR - call after every OTA partition switch
-    void disarm();                  // OTA safety: detach ISR, force gate LOW, stop servo timer
+    void arm(bool startInhibited = false); // (re)attach the ZC ISR; startInhibited keeps _forceOff=true
+    void disarm();                         // OTA safety: detach ISR, force gate LOW, stop servo timer
     bool isArmed() const { return _armed; }
 
     // ---- command surface (task context) -------------------------------------------------------
@@ -57,6 +58,10 @@ public:
     uint32_t mainsHz() const        { return _mainsHz.load(std::memory_order_relaxed); }       // 50 or 60
     uint32_t detectedHz() const     { return _detectedHz.load(std::memory_order_relaxed); }    // 0 until first detection
     bool     acPowerPresent() const { return _acPowerPresent.load(std::memory_order_relaxed) != 0; }
+    // True only when ZC monitoring is armed AND either mains AC has been observed or enough time
+    // has elapsed since arm() for any live AC to produce ZC edges. While false, AC presence is
+    // unknown and must never authorize releasing a safety hold.
+    bool     acObservationValid() const;
     bool     brewConfirmed() const  { return _brewConfirmed.load(std::memory_order_relaxed) != 0; }
     uint32_t lastPulseUs() const    { return _lastPulseUs.load(std::memory_order_relaxed); }
     uint32_t pulsesAccepted() const { return _pulseCount.load(std::memory_order_relaxed); }
@@ -81,6 +86,8 @@ public:
 
     // Called from the 100 Hz control task to service the missing-pulse watchdog
     void tickWatchdog();
+    // Called at the end of a completed control tick to publish liveness for PROFILE-mode ISR drive.
+    void feedControlHeartbeat();
 
     // Gate hold window in microseconds for the currently selected mains frequency
     uint32_t gateHoldUs() const;
@@ -90,7 +97,7 @@ public:
     static void IRAM_ATTR zcIsrTrampoline();
 
 private:
-    void IRAM_ATTR onZeroCross(uint32_t nowUs);
+    void IRAM_ATTR onZeroCross(int64_t nowUs64);
 
     // Bresenham accumulator, shared between ISR and control task (atomic)
     std::atomic<int32_t>  _bresenham{0};
@@ -122,6 +129,7 @@ private:
     std::atomic<uint32_t> _recentAccepted{0};
     std::atomic<uint32_t> _recentRejected{0};
     std::atomic<bool>     _armed{false};
+    int64_t               _armedSinceUs = 0;   // protected by _gateMux (avoids 64-bit std::atomic linkage on Xtensa)
     std::atomic<bool>     _forceOff{false};
     std::atomic<bool>     _acLossExpected{true};
     std::atomic<uint8_t>  _mainsAuto{1};   // 1 = auto-detect 50/60 Hz (snapshot of the config)
@@ -133,6 +141,18 @@ private:
     uint32_t _detectAccumUs = 0;
     uint8_t  _halfPhase     = 0;    // toggles every accepted ZC edge
     uint32_t _zcDetectCount = 0;
+
+    // Control-task heartbeat timeout in PROFILE mode: if taskControl stalls for longer than this
+    // without completing a control tick (feedControlHeartbeat), the ISR latches _ctrlHbExpired
+    // fail-closed and holds gate LOW. Uses 64-bit esp_timer_get_time() under _gateMux so it cannot
+    // wrap. PASSIVE mode (machine-owned boiler autofill / manual brew) is unaffected.
+    static constexpr int64_t CTRL_HEARTBEAT_TIMEOUT_US = 250000LL;
+    int64_t               _ctrlHeartbeatUs = 0;
+    bool                  _ctrlHbExpired   = true;
+
+    // Tiny spinlock shared between onZeroCross() ISR and forceGateOff()/disarm()/tickWatchdog()
+    // so task-context gate cuts and missing-pulse resets cannot race an in-flight ISR edge.
+    mutable portMUX_TYPE  _gateMux = portMUX_INITIALIZER_UNLOCKED;
 
     static PsmDimmer* s_instance;
 };

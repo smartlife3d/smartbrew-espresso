@@ -206,8 +206,10 @@ re-enabled. OTA only replaces the firmware, so the ledger and profiles stay.
 In the same card, pick **Production** or **Beta**, press **Check for Update**, then **Install**.
 The controller reads the GitHub release whose tag is `production` or `beta` in
 `smartlife3d/smartbrew-espresso` (override with `-DSB_OTA_REPO="\"owner/name\""`), and
-downloads its `firmware.bin` (or, failing that, its first `.bin` asset). It needs Wi-Fi with
-internet access. To publish a build, upload the new `firmware.bin` to that release, replacing the
+downloads the asset whose filename matches `SB_OTA_ASSET_NAME` exactly (`firmware.bin` by default;
+override with `-DSB_OTA_ASSET_NAME="\"custom.bin\""` at build time — there is no fallback to an
+arbitrary `.bin` asset). It needs Wi-Fi with internet access. To publish a build, upload the new
+`firmware.bin` (or your configured `SB_OTA_ASSET_NAME`) to that release, replacing the
 old asset. The controller compares the asset's id and update time with those saved after the last
 install, so a replaced asset shows as a new build even when the tag name is unchanged. The REST endpoints,
 including the URL-based and GitHub release updates, are listed in [API.md](API.md).

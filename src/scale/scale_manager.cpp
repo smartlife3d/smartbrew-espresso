@@ -30,7 +30,7 @@ const char* scaleLinkName(ScaleLink l) {
 }
 
 const char* ScaleManager::stateName() const {
-    switch (_state) {
+    switch (state()) {
         case ScaleState::IDLE:      return "idle";
         case ScaleState::SCANNING:  return "scanning";
         case ScaleState::CONNECTING:return "connecting";
@@ -167,11 +167,74 @@ ScaleDriver* ScaleManager::driverFor(ScaleLink l) {
 }
 
 void ScaleManager::setState(ScaleState s) {
-    if (_state == s) return;
-    SB_LOGD("Scale state: %s -> %s", stateName(), s == ScaleState::SCANNING ? "scanning" :
-            s == ScaleState::CONNECTING ? "connecting" : s == ScaleState::CONNECTED ? "connected" :
-            s == ScaleState::STALE ? "stale" : s == ScaleState::CONNECTED ? "connected" : "idle");
-    _state = s;
+    portENTER_CRITICAL(&_readingsMux);
+    const ScaleState prev = _state.load(std::memory_order_acquire);
+    if (prev == s) {
+        portEXIT_CRITICAL(&_readingsMux);
+        return;
+    }
+    _state.store(s, std::memory_order_release);
+    if (s == ScaleState::STALE || s == ScaleState::IDLE) {
+        _slopeWin.reset();
+        _flowGs = 0.0f;
+        if (s == ScaleState::IDLE) {
+            _valid = false;
+        }
+    }
+    portEXIT_CRITICAL(&_readingsMux);
+    SB_LOGD("Scale state: %s -> %s",
+            prev == ScaleState::SCANNING ? "scanning" :
+            prev == ScaleState::CONNECTING ? "connecting" :
+            prev == ScaleState::CONNECTED ? "connected" :
+            prev == ScaleState::STALE ? "stale" : "idle",
+            s == ScaleState::SCANNING ? "scanning" :
+            s == ScaleState::CONNECTING ? "connecting" :
+            s == ScaleState::CONNECTED ? "connected" :
+            s == ScaleState::STALE ? "stale" : "idle");
+}
+
+bool ScaleManager::transitionToStaleIfOld(uint32_t nowMs) {
+    bool transitioned = false;
+    portENTER_CRITICAL(&_readingsMux);
+    const ScaleState cur = _state.load(std::memory_order_acquire);
+    if (cur == ScaleState::CONNECTED && (int32_t)(nowMs - _lastUpdateMs) > 500) {
+        _state.store(ScaleState::STALE, std::memory_order_release);
+        _slopeWin.reset();
+        _flowGs = 0.0f;
+        transitioned = true;
+    }
+    portEXIT_CRITICAL(&_readingsMux);
+    if (transitioned) {
+        SB_LOGD("Scale state: connected -> stale");
+    }
+    return transitioned;
+}
+
+ScaleSnapshot ScaleManager::snapshot(uint32_t nowMs) const {
+    ScaleSnapshot snap;
+    portENTER_CRITICAL(&_readingsMux);
+    snap.state        = _state.load(std::memory_order_acquire);
+    snap.valid        = _valid;
+    snap.grams        = _grams;
+    snap.flowGs       = _flowGs;
+    snap.battery      = _battery;
+    snap.lastUpdateMs = _lastUpdateMs;
+    portEXIT_CRITICAL(&_readingsMux);
+    snap.linkAgeMs = (int32_t)(nowMs - snap.lastUpdateMs);
+    snap.fresh     = (snap.state == ScaleState::CONNECTED) && snap.valid &&
+                     snap.linkAgeMs <= 500;
+    return snap;
+}
+
+uint8_t ScaleManager::copyDiscoveredScales(DiscoveredScale* out, uint8_t cap) const {
+    if (!out || cap == 0) return 0;
+    portENTER_CRITICAL(&_readingsMux);
+    const uint8_t n = (_discoveredCount < cap) ? _discoveredCount : cap;
+    for (uint8_t i = 0; i < n; ++i) {
+        out[i] = _discoveredScales[i];
+    }
+    portEXIT_CRITICAL(&_readingsMux);
+    return n;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -226,6 +289,7 @@ void ScaleManager::doStartScan(uint8_t seconds, bool discoveryOnly) {
     // with it so the dashboard still shows the paired scale next to the others in range.
     const bool linked = (_client != nullptr && _client->isConnected());
     if (_discovering) {
+        portENTER_CRITICAL(&_readingsMux);
         _discoveredCount = 0;
         memset(_discoveredScales, 0, sizeof(_discoveredScales));
         if (linked) {
@@ -235,6 +299,7 @@ void ScaleManager::doStartScan(uint8_t seconds, bool discoveryOnly) {
             strlcpy(ds.link, scaleLinkName(_link), sizeof(ds.link));
             ds.rssi = (int8_t)_client->getRssi();
         }
+        portEXIT_CRITICAL(&_readingsMux);
     }
     // A discovery scan beside a live link leaves the link state alone: the scale stays CONNECTED.
     if (!linked) setState(ScaleState::SCANNING);
@@ -421,9 +486,7 @@ bool ScaleManager::matchScale(const char* name, const char* uuidList, ScaleLink&
     }
 
     // In targeted mode (explicit MAC configured in settings), allow vendor service UUIDs
-    const char* want = g_config.cfg().scaleMac;
-    const bool autoPair = (strcmp(want, "AUTO") == 0);
-    if (!autoPair && (has("ffe0") || has("fff0") || has("ffe1") || has("fff4"))) {
+    if (scaleConfigured() && (has("ffe0") || has("fff0") || has("ffe1") || has("fff4"))) {
         outLink = ScaleLink::GENERIC;
         return true;
     }
@@ -436,8 +499,9 @@ bool ScaleManager::connectTo(NimBLEAddress addr, ScaleLink link, const char* nam
     // Teardown previous client and state BEFORE setting the new driver
     teardownClient();
 
-    _driver = driverFor(link);
-    if (!_driver) {
+    ScaleDriver* drv = driverFor(link);
+    _driver.store(drv, std::memory_order_release);
+    if (!drv) {
         setState(ScaleState::IDLE);
         return false;
     }
@@ -447,7 +511,7 @@ bool ScaleManager::connectTo(NimBLEAddress addr, ScaleLink link, const char* nam
 
     _client = NimBLEDevice::createClient();
     if (!_client) {
-        _driver = nullptr;
+        _driver.store(nullptr, std::memory_order_release);
         setState(ScaleState::IDLE);
         return false;
     }
@@ -514,7 +578,7 @@ bool ScaleManager::connectTo(NimBLEAddress addr, ScaleLink link, const char* nam
                         m.c_str(), scaleLinkName(link));
                 link = ScaleLink::TIMEMORE;
                 _link = link;
-                _driver = driverFor(link);
+                _driver.store(driverFor(link), std::memory_order_release);
                 if (!_name[0] || strcmp(_name, "scale") == 0) {
                     strlcpy(_name, "TIMEMORE", sizeof(_name));
                 }
@@ -579,15 +643,21 @@ bool ScaleManager::connectTo(NimBLEAddress addr, ScaleLink link, const char* nam
         return false;
     }
 
-    if (_driver) {
-        _driver->onConnected(scaleSvc);
+    drv = _driver.load(std::memory_order_acquire);
+    if (drv) {
+        drv->onConnected(scaleSvc);
     }
 
+    portENTER_CRITICAL(&_readingsMux);
     _updateCount   = 0;
     _lastUpdateMs  = millis();
     _tareActive    = false;
-    resetRegression();
-    setState(ScaleState::CONNECTED);
+    _slopeWin.reset();
+    _flowGs        = 0.0f;
+    _cutoffWeightG = 0.0f;
+    _cutoffSlopeGs = 0.0f;
+    _state.store(ScaleState::CONNECTED, std::memory_order_release);
+    portEXIT_CRITICAL(&_readingsMux);
     // The connected scale stops advertising, so list it here - otherwise a dashboard opened after
     // the connect would find the paired scale missing from "Discovered Scales" until a new scan.
     rememberScale(_mac, _name, link, (int8_t)_client->getRssi());
@@ -596,7 +666,7 @@ bool ScaleManager::connectTo(NimBLEAddress addr, ScaleLink link, const char* nam
 }
 
 void ScaleManager::onClientDisconnected() {
-    _driver = nullptr;
+    _driver.store(nullptr, std::memory_order_release);
     setState(ScaleState::IDLE);
     _pendingTeardownClient = true;
     _reconnectAfterMs = millis() + 1500;
@@ -618,7 +688,7 @@ void ScaleManager::teardownClient() {
     if (_client) {
         NimBLEClient* c = _client;
         _client = nullptr;
-        _driver = nullptr;
+        _driver.store(nullptr, std::memory_order_release);
         if (_bleInit) {
             if (c->isConnected()) {
                 c->disconnect();
@@ -634,7 +704,7 @@ void ScaleManager::teardownClient() {
             NimBLEDevice::deleteClient(c);
         }
     }
-    _driver  = nullptr;
+    _driver.store(nullptr, std::memory_order_release);
 }
 
 void ScaleManager::disconnect() {
@@ -661,10 +731,9 @@ void ScaleManager::publishReading(const ScaleReading& r) {
     if (r.tareActive) _tareAcked = true;   // only the scale itself can assert this
     _lastUpdateMs = now;
     _updateCount++;
+    _state.store(ScaleState::CONNECTED, std::memory_order_release);
     pushReading(netGrams, now);
     portEXIT_CRITICAL(&_readingsMux);
-
-    if (_state != ScaleState::CONNECTED) setState(ScaleState::CONNECTED);
 
     g_aux.onWeight(netGrams, r.batteryPct);
 }
@@ -691,8 +760,9 @@ void ScaleManager::onNotifyTrampoline(NimBLERemoteCharacteristic* ch, uint8_t* d
     (void)isNotify;
     if (!s_scaleInstance || !ch || !data) return;
     ScaleManager* m = s_scaleInstance;
-    if (!m->_driver) return;
-    m->_driver->onNotify(ch, data, len);
+    ScaleDriver* drv = m->_driver.load(std::memory_order_acquire);
+    if (!drv) return;
+    drv->onNotify(ch, data, len);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -700,8 +770,10 @@ void ScaleManager::onNotifyTrampoline(NimBLERemoteCharacteristic* ch, uint8_t* d
 // -------------------------------------------------------------------------------------------------
 bool ScaleManager::tare() {
     const uint32_t now = millis();
-    const bool hasBleScale = (_driver != nullptr && _driver->canTare() &&
-                              (_state == ScaleState::CONNECTED || _state == ScaleState::STALE));
+    ScaleDriver* drv = _driver.load(std::memory_order_acquire);
+    const ScaleState st = state();
+    const bool hasBleScale = (drv != nullptr && drv->canTare() &&
+                              (st == ScaleState::CONNECTED || st == ScaleState::STALE));
 
     portENTER_CRITICAL(&_readingsMux);
     _tareAcked = false;     // cleared: only a fresh device report can re-assert it
@@ -719,12 +791,12 @@ bool ScaleManager::tare() {
         _pendingTare     = true;
     } else {
         // Software-only tare fallback when no BLE scale driver is active.
+        // Preserve _valid and _lastUpdateMs from the last actual measurement so a local software
+        // offset never fabricates measurement freshness.
         _tareOffsetG     = _rawGrams;
         _grams           = 0.0f;
         _tareActive      = true;
         _tareCommandSent = false;
-        _valid           = true;
-        _lastUpdateMs    = now;
     }
     const float rawG = _rawGrams;
     const float offG = _tareOffsetG;
@@ -763,15 +835,41 @@ bool ScaleManager::takeCutoffSignal() {
 // -------------------------------------------------------------------------------------------------
 // Core 1 100 Hz control tick: strictly non-blocking (no BLE stack / GATT calls).
 // -------------------------------------------------------------------------------------------------
-void ScaleManager::tick(uint32_t nowMs, float targetG, bool brewing, bool lockoutActive,
-                        bool tailActive) {
+ScaleSnapshot ScaleManager::tick(uint32_t nowMs, float targetG, bool brewing, bool lockoutActive,
+                                 bool tailActive) {
     _brewing = brewing;
     _lockoutActive = lockoutActive;
     _tailActive = tailActive;
 
-    const int32_t linkAgeMs = (int32_t)(nowMs - _lastUpdateMs);
-    if (_state == ScaleState::CONNECTED && linkAgeMs > 500) {
-        setState(ScaleState::STALE);
+    // Coherent snapshot of scale state and latest reading under _readingsMux, including stale
+    // transition + regression reset inside the same critical section. The exact same snapshot
+    // drives predictive cutoff and is returned to BrewController::tick().
+    ScaleSnapshot snap;
+    float curSlope = 0.0f;
+    bool alreadyCutoff = false;
+    bool becameStale = false;
+    portENTER_CRITICAL(&_readingsMux);
+    snap.lastUpdateMs = _lastUpdateMs;
+    snap.state        = _state.load(std::memory_order_acquire);
+    snap.linkAgeMs    = (int32_t)(nowMs - snap.lastUpdateMs);
+    if (snap.state == ScaleState::CONNECTED && snap.linkAgeMs > 500) {
+        _state.store(ScaleState::STALE, std::memory_order_release);
+        snap.state = ScaleState::STALE;
+        _slopeWin.reset();
+        _flowGs = 0.0f;
+        becameStale = true;
+    }
+    snap.valid    = _valid;
+    snap.grams    = _grams;
+    snap.flowGs   = _flowGs;
+    snap.battery  = _battery;
+    snap.fresh    = (snap.state == ScaleState::CONNECTED) && snap.valid &&
+                    (snap.linkAgeMs <= 500);
+    curSlope      = _slopeWin.slope();
+    alreadyCutoff = _cutoff;
+    portEXIT_CRITICAL(&_readingsMux);
+    if (becameStale) {
+        SB_LOGD("Scale state: connected -> stale");
     }
 
     if (!brewing) {
@@ -783,43 +881,35 @@ void ScaleManager::tick(uint32_t nowMs, float targetG, bool brewing, bool lockou
             _flowGs  = 0.0f;
             _cutoff  = false;
             portEXIT_CRITICAL(&_readingsMux);
+            snap.flowGs = 0.0f;
         } else {
             portENTER_CRITICAL(&_readingsMux);
             _cutoff = false;
             portEXIT_CRITICAL(&_readingsMux);
         }
-        return;
+        return snap;
     }
 
-    // Predictive cutoff (docs/PumpFlow.md). The lockout suppresses the DECISION only - the regression
-    // window has been filling all along (see pushReading()).
-    if (lockoutActive || targetG <= 0.1f || !_valid) {
-        return;
+    // Predictive cutoff (docs/PumpFlow.md). Require a fresh CONNECTED sample (never STALE).
+    if (lockoutActive || targetG <= 0.1f || !snap.fresh) {
+        return snap;
     }
-
-    float curGrams = 0.0f;
-    float curSlope = 0.0f;
-    bool alreadyCutoff = false;
-    portENTER_CRITICAL(&_readingsMux);
-    curGrams = _grams;
-    curSlope = _slopeWin.slope();
-    alreadyCutoff = _cutoff;
-    portEXIT_CRITICAL(&_readingsMux);
 
     const float slopeClamped = sbCutoffSlopeClamp(curSlope);
     const float predicted    = slopeClamped * g_config.cfg().scaleLagSec;
     const float stopAt       = targetG - predicted;
 
-    if (curGrams >= stopAt && !alreadyCutoff) {
+    if (snap.grams >= stopAt && !alreadyCutoff) {
         portENTER_CRITICAL(&_readingsMux);
         _cutoff = true;
         _cutoffEvents++;
-        _cutoffWeightG = curGrams;
+        _cutoffWeightG = snap.grams;
         _cutoffSlopeGs = curSlope;
         portEXIT_CRITICAL(&_readingsMux);
         SB_LOGI("WEIGHT CUTOFF: %.1f g >= %.1f g target - %.2f g predicted (slope %.2f g/s)",
-                curGrams, targetG, predicted, curSlope);
+                snap.grams, targetG, predicted, curSlope);
     }
+    return snap;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -883,21 +973,23 @@ void ScaleManager::serviceBle(uint32_t nowMs) {
 
     if (doTare) {
         bool sent = false;
-        if (_driver && (_state == ScaleState::CONNECTED || _state == ScaleState::STALE)) {
-            sent = _driver->sendTare();
+        ScaleDriver* drv = _driver.load(std::memory_order_acquire);
+        const ScaleState st = state();
+        if (drv && (st == ScaleState::CONNECTED || st == ScaleState::STALE)) {
+            sent = drv->sendTare();
         }
         portENTER_CRITICAL(&_readingsMux);
         if (sent) {
             _tareOffsetG     = 0.0f;
             _tareCommandSent = true;
         } else {
-            // Fallback to software tare if the scale driver could not send a BLE tare
+            // Fallback to software tare if the scale driver could not send a BLE tare.
+            // Preserve _valid and _lastUpdateMs from the last actual measurement so software tare
+            // never fabricates measurement freshness.
             _tareOffsetG     = _rawGrams;
             _grams           = 0.0f;
             _tareActive      = true;
             _tareCommandSent = false;
-            _valid           = true;
-            _lastUpdateMs    = nowMs;
         }
         portEXIT_CRITICAL(&_readingsMux);
         SB_LOGI("Scale BLE tare processed (%s)", sent ? "hardware write ok" : "software fallback");
@@ -905,17 +997,17 @@ void ScaleManager::serviceBle(uint32_t nowMs) {
 
     // 2. Stop active scan if a shot started and either a scale is already connected or none is paired
     const bool brewing = _brewing;
-    if (brewing && _state == ScaleState::SCANNING && (_client || !scaleConfigured())) {
+    if (brewing && state() == ScaleState::SCANNING && (_client || !scaleConfigured())) {
         SB_LOGI("Shot started - stopping the BLE scan to keep the telemetry link responsive.");
         stopScan();
         _reconnectAfterMs = 0;
     }
 
     // 3. Safety timeout for discovery scan
-    if (_discovering && _scanDeadlineMs != 0 && nowMs > _scanDeadlineMs) {
+    if (_discovering && _scanDeadlineMs != 0 && (int32_t)(nowMs - _scanDeadlineMs) >= 0) {
         _discovering = false;
         _scanDeadlineMs = 0;
-        if (_state == ScaleState::SCANNING) {
+        if (state() == ScaleState::SCANNING) {
             stopScan();
         }
         if (!scaleConfigured()) {
@@ -924,22 +1016,20 @@ void ScaleManager::serviceBle(uint32_t nowMs) {
     }
 
     // 4. Liveness & dead-link teardown when idle
-    const int32_t linkAgeMs = (int32_t)(nowMs - _lastUpdateMs);
-    if (_state == ScaleState::CONNECTED || _state == ScaleState::STALE) {
-        if (linkAgeMs > 500 && _state == ScaleState::CONNECTED) {
-            setState(ScaleState::STALE);
-        }
-        if (!brewing && linkAgeMs > 2000) {
+    transitionToStaleIfOld(nowMs);
+    const ScaleSnapshot snap = snapshot(nowMs);
+    if (snap.state == ScaleState::CONNECTED || snap.state == ScaleState::STALE) {
+        if (!brewing && snap.linkAgeMs > 2000) {
             SB_LOGW("Scale link dead (no data for %ld ms) - tearing down to auto-reconnect",
-                    (long)linkAgeMs);
+                    (long)snap.linkAgeMs);
             teardownClient();
             setState(ScaleState::IDLE);
             _reconnectAfterMs = nowMs + 1000;
         }
     }
 
-    if (_driver) {
-        _driver->service();
+    if (ScaleDriver* drv = _driver.load(std::memory_order_acquire)) {
+        drv->service();
     }
 
     // 5. Deferred connect after scan or scheduled auto-reconnect (never interrupt an active brew!)
@@ -956,10 +1046,10 @@ void ScaleManager::serviceBle(uint32_t nowMs) {
             _pendingConnect = false;
             stopScan();
             connectTo(_pendingAddr, _pendingLink, _name);
-        } else if (scaleConfigured() && !_client && _state == ScaleState::IDLE) {
+        } else if (scaleConfigured() && !_client && state() == ScaleState::IDLE) {
             if (_reconnectAfterMs == 0) {
                 _reconnectAfterMs = nowMs + 500;
-            } else if (nowMs >= _reconnectAfterMs) {
+            } else if ((int32_t)(nowMs - _reconnectAfterMs) >= 0) {
                 _reconnectAfterMs = 0;
                 doStartScan(6, /*discoveryOnly=*/false);
             }

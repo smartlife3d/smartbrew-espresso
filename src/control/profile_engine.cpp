@@ -9,6 +9,8 @@
 #include <ArduinoJson.h>
 #include <FS.h>
 #include <LittleFS.h>
+#include <memory>
+#include <new>
 
 #define PROFILE_DIR   "/profiles"
 #define PROFILE_INDEX "/profiles/index.json"
@@ -85,13 +87,14 @@ bool parseCurve(const char* s, Curve& out) {
 // smoothstep - cheap, monotone, and visually indistinguishable from the real easing curves for a
 // pressure setpoint.
 float applyCurve(Curve c, float t) {
+    if (c == Curve::INSTANT) return (t >= 0.0f) ? 1.0f : 0.0f;
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return (c == Curve::CONSTANT) ? 0.0f : 1.0f;
     switch (c) {
         case Curve::LINEAR:
             return t;
         case Curve::INSTANT:
-            return (t >= 1.0f) ? 1.0f : 0.0f;
+            return 1.0f;
         case Curve::CONSTANT:
             return 0.0f;
         case Curve::EASE_IN: {
@@ -204,8 +207,9 @@ void ProfileEngine::stop() {
 void ProfileEngine::nextPhase(uint32_t nowMs) {
     if (!_loaded) return;
     if (_phaseIdx + 1 >= _p.phaseCount) {
-        SB_LOGI("NEXT_PHASE requested but already on the last phase.");
+        SB_LOGI("NEXT_PHASE requested on the last phase - ending profile.");
         _finished = true;
+        _running  = false;
         return;
     }
     SB_LOGI("[PHASE] '%s' -> '%s' (requested by the operator)", phaseName(), _p.phases[_phaseIdx + 1].name);
@@ -283,16 +287,19 @@ float ProfileEngine::targetForPhase(const Phase& ph, float tNorm) const {
 }
 
 // -------------------------------------------------------------------------------------------------
-float ProfileEngine::tick(float pressureBar, float weightG, float flowVirt, uint32_t nowMs, bool isSimulation) {
+float ProfileEngine::tick(float pressureBar, float weightG, float flowVirt, uint32_t nowMs,
+                          bool isSimulation, bool scaleFresh) {
     if (!_running || !_loaded || _phaseIdx >= _p.phaseCount) {
         _currentTarget = 0.0f;
         return 0.0f;
     }
 
-    _phaseElapsedSec = (nowMs >= _phaseStartMs) ? ((float)(nowMs - _phaseStartMs) * 0.001f) : 0.0f;
+    const int32_t phDeltaMs = (int32_t)(nowMs - _phaseStartMs);
+    _phaseElapsedSec = (phDeltaMs > 0) ? ((float)phDeltaMs * 0.001f) : 0.0f;
 
     // Global shot timeout
-    const float totalSec = (nowMs >= _startMs) ? ((float)(nowMs - _startMs) * 0.001f) : 0.0f;
+    const int32_t totDeltaMs = (int32_t)(nowMs - _startMs);
+    const float totalSec = (totDeltaMs > 0) ? ((float)totDeltaMs * 0.001f) : 0.0f;
     if (_p.maxTotalTimeSec > 0.5f && totalSec >= _p.maxTotalTimeSec) {
         SB_LOGW("Shot hit maxTotalTimeSec (%.1f s) - ending run.", _p.maxTotalTimeSec);
         _finished = true;
@@ -316,7 +323,7 @@ float ProfileEngine::tick(float pressureBar, float weightG, float flowVirt, uint
 
     // ---- transition ----------------------------------------------------------------------------
     const bool done = transitionSatisfied(ph.transition, pressureBar, weightG, flowVirt,
-                                          _phaseElapsedSec, isSimulation);
+                                          _phaseElapsedSec, isSimulation, scaleFresh);
     if (done) {
         buildTransitionReason(ph.transition, pressureBar, weightG, flowVirt,
                               _phaseElapsedSec, isSimulation);
@@ -335,7 +342,11 @@ float ProfileEngine::tick(float pressureBar, float weightG, float flowVirt, uint
 }
 
 bool ProfileEngine::transitionSatisfied(const Transition& tr, float pressure, float weight,
-                                        float flowVirt, float elapsedSec, bool isSimulation) {
+                                        float flowVirt, float elapsedSec,
+                                        bool isSimulation, bool scaleFresh) {
+    // Pass NAN for weight when scale data is stale/disconnected so IEEE comparisons for WEIGHT_GE
+    // and WEIGHT_LE stay false without disturbing non-weight triggers or already-latched triggers.
+    const float evalWeight = scaleFresh ? weight : NAN;
     if (!isSimulation && _phaseIdx < _p.phaseCount) {
         Transition& mutTr = _p.phases[_phaseIdx].transition;
         for (uint8_t i = 0; i < mutTr.triggerCount; ++i) {
@@ -343,7 +354,7 @@ bool ProfileEngine::transitionSatisfied(const Transition& tr, float pressure, fl
             if (!t.armed) {
                 switch (t.type) {
                     case TriggerType::PRESSURE_LE: t.armed = (pressure > t.value); break;
-                    case TriggerType::WEIGHT_LE:   t.armed = (weight   > t.value); break;
+                    case TriggerType::WEIGHT_LE:   t.armed = scaleFresh && (evalWeight > t.value); break;
                     case TriggerType::FLOW_LE:     t.armed = (flowVirt > t.value); break;
                     default:                       t.armed = true;                 break;
                 }
@@ -352,17 +363,17 @@ bool ProfileEngine::transitionSatisfied(const Transition& tr, float pressure, fl
                 switch (t.type) {
                     case TriggerType::PRESSURE_GE: t.fired = pressureGeHeld(pressure, t.value, elapsedSec, t.holdStartSec); break;
                     case TriggerType::PRESSURE_LE: t.fired = (elapsedSec >= 0.25f) && (pressure <= t.value); break;
-                    case TriggerType::WEIGHT_GE:   t.fired = (weight   >= t.value); break;
-                    case TriggerType::WEIGHT_LE:   t.fired = (elapsedSec >= 0.25f) && (weight   <= t.value); break;
+                    case TriggerType::WEIGHT_GE:   t.fired = scaleFresh && (evalWeight >= t.value); break;
+                    case TriggerType::WEIGHT_LE:   t.fired = scaleFresh && (elapsedSec >= 0.25f) && (evalWeight <= t.value); break;
                     case TriggerType::TIME_SEC:    t.fired = (elapsedSec >= t.value); break;
                     case TriggerType::FLOW_GE:     t.fired = (flowVirt >= t.value); break;
                     case TriggerType::FLOW_LE:     t.fired = (elapsedSec >= 0.25f) && (flowVirt <= t.value); break;
                 }
             }
         }
-        return evaluateTransition(mutTr, pressure, weight, flowVirt, elapsedSec, isSimulation);
+        return evaluateTransition(mutTr, pressure, evalWeight, flowVirt, elapsedSec, isSimulation);
     }
-    return evaluateTransition(tr, pressure, weight, flowVirt, elapsedSec, isSimulation);
+    return evaluateTransition(tr, pressure, evalWeight, flowVirt, elapsedSec, isSimulation);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -371,12 +382,21 @@ bool ProfileEngine::transitionSatisfied(const Transition& tr, float pressure, fl
 bool ProfileEngine::parseJson(const char* json, Profile& out, char* err, size_t errLen) {
     if (err && errLen) err[0] = '\0';
     DynamicJsonDocument doc(8192);
+    if (doc.capacity() == 0) {
+        if (err && errLen) snprintf(err, errLen, "out of memory");
+        return false;
+    }
     if (deserializeJson(doc, json)) {
         if (err && errLen) snprintf(err, errLen, "malformed JSON");
         return false;
     }
 
-    Profile p{};
+    std::unique_ptr<Profile> pPtr(new (std::nothrow) Profile{});
+    if (!pPtr) {
+        if (err && errLen) snprintf(err, errLen, "out of memory");
+        return false;
+    }
+    Profile& p = *pPtr;
     const char* profileName = doc["name"] | (doc["label"] | "Unnamed");
     strlcpy(p.name, profileName, sizeof(p.name));
 
@@ -399,160 +419,556 @@ bool ProfileEngine::parseJson(const char* json, Profile& out, char* err, size_t 
 
     strlcpy(p.author, doc["author"] | (doc.containsKey("type") && strcmp(doc["type"] | "", "pro") == 0 ? "Imported" : ""), sizeof(p.author));
 
+    // Strict numeric helper: rejects non-numeric JSON types (strings, bools, objects, arrays, null)
+    // and non-finite floats instead of silently coercing them to 0.0f.
+    auto readFloat = [](JsonVariantConst v, float& outVal) -> bool {
+        if (!v.is<float>()) return false;
+        const float f = v.as<float>();
+        if (!isfinite(f)) return false;
+        outVal = f;
+        return true;
+    };
+    auto triggerValueValid = [](TriggerType tt, float v) -> bool {
+        if (!isfinite(v) || v < 0.0f) return false;
+        switch (tt) {
+            case TriggerType::PRESSURE_GE:
+            case TriggerType::PRESSURE_LE:
+                return v <= 16.0f;
+            case TriggerType::FLOW_GE:
+            case TriggerType::FLOW_LE:
+                return v <= 15.0f;
+            case TriggerType::WEIGHT_GE:
+            case TriggerType::WEIGHT_LE:
+                return v <= 500.0f;
+            case TriggerType::TIME_SEC:
+                return v <= 120.0f;
+        }
+        return false;
+    };
+
     // Target weight: check native, an imported `targets` array, or globalStopConditions
-    if (doc.containsKey("targetWeightG")) {
-        p.targetWeightG = doc["targetWeightG"].as<float>();
-    } else if (doc.containsKey("target_weight")) {
-        p.targetWeightG = doc["target_weight"].as<float>();
-    } else if (doc.containsKey("globalStopConditions") && doc["globalStopConditions"].containsKey("weight")) {
-        p.targetWeightG = doc["globalStopConditions"]["weight"].as<float>();
+    if (doc.containsKey("globalStopConditions") && !doc["globalStopConditions"].isNull() &&
+        !doc["globalStopConditions"].is<JsonObject>()) {
+        if (err && errLen) snprintf(err, errLen, "globalStopConditions must be an object");
+        return false;
+    }
+    if (doc.containsKey("targetWeightG") && !doc["targetWeightG"].isNull()) {
+        if (!readFloat(doc["targetWeightG"], p.targetWeightG)) {
+            if (err && errLen) snprintf(err, errLen, "invalid targetWeightG");
+            return false;
+        }
+    } else if (doc.containsKey("target_weight") && !doc["target_weight"].isNull()) {
+        if (!readFloat(doc["target_weight"], p.targetWeightG)) {
+            if (err && errLen) snprintf(err, errLen, "invalid target_weight");
+            return false;
+        }
+    } else if (doc.containsKey("globalStopConditions") && doc["globalStopConditions"].is<JsonObject>() &&
+               doc["globalStopConditions"].containsKey("weight") && !doc["globalStopConditions"]["weight"].isNull()) {
+        if (!readFloat(doc["globalStopConditions"]["weight"], p.targetWeightG)) {
+            if (err && errLen) snprintf(err, errLen, "invalid globalStopConditions.weight");
+            return false;
+        }
     } else {
         p.targetWeightG = 36.0f; // Default baseline
     }
+    if (!isfinite(p.targetWeightG) || p.targetWeightG < 0.0f || p.targetWeightG > 500.0f) {
+        if (err && errLen) snprintf(err, errLen, "targetWeightG out of range (0..500 g)");
+        return false;
+    }
 
-    p.maxTotalTimeSec = doc.containsKey("maxTotalTimeSec") ? doc["maxTotalTimeSec"].as<float>() : (doc["max_duration"] | 60.0f);
+    const bool hasMaxTime = (doc.containsKey("maxTotalTimeSec") && !doc["maxTotalTimeSec"].isNull()) ||
+                            (doc.containsKey("max_duration") && !doc["max_duration"].isNull());
+    if (hasMaxTime) {
+        JsonVariantConst maxTimeVar;
+        if (doc.containsKey("maxTotalTimeSec") && !doc["maxTotalTimeSec"].isNull()) {
+            maxTimeVar = doc["maxTotalTimeSec"].as<JsonVariantConst>();
+        } else {
+            maxTimeVar = doc["max_duration"].as<JsonVariantConst>();
+        }
+        if (!readFloat(maxTimeVar, p.maxTotalTimeSec) || p.maxTotalTimeSec < 0.0f) {
+            if (err && errLen) snprintf(err, errLen, "invalid maxTotalTimeSec");
+            return false;
+        }
+        // Preserve documented legacy sentinel (0 = use 60 s default) so existing saved profiles
+        // stay compatible, while explicitly rejecting invalid nonzero values outside 1..120 s.
+        if (p.maxTotalTimeSec == 0.0f) {
+            p.maxTotalTimeSec = 60.0f;
+        } else if (p.maxTotalTimeSec < 1.0f || p.maxTotalTimeSec > 120.0f) {
+            if (err && errLen) snprintf(err, errLen, "maxTotalTimeSec out of range (1..120 s)");
+            return false;
+        }
+    } else {
+        p.maxTotalTimeSec = 60.0f;
+    }
 
-    JsonArray phases = doc.containsKey("phases") ? doc["phases"].as<JsonArray>() : doc["steps"].as<JsonArray>();
+    auto parsePhaseMode = [](const char* s, PhaseMode& modeOut) -> bool {
+        if (!s || !*s) return false;
+        if (strcasecmp(s, "pressure") == 0) { modeOut = PhaseMode::PRESSURE; return true; }
+        if (strcasecmp(s, "flow") == 0)     { modeOut = PhaseMode::FLOW;     return true; }
+        if (strcasecmp(s, "power") == 0)    { modeOut = PhaseMode::POWER;    return true; }
+        if (strcasecmp(s, "pause") == 0)    { modeOut = PhaseMode::PAUSE;    return true; }
+        return false;
+    };
+
+    JsonArray phases;
+    if (doc.containsKey("phases")) {
+        if (!doc["phases"].is<JsonArray>()) {
+            if (err && errLen) snprintf(err, errLen, "phases must be an array");
+            return false;
+        }
+        phases = doc["phases"].as<JsonArray>();
+    } else if (doc.containsKey("steps")) {
+        if (!doc["steps"].is<JsonArray>()) {
+            if (err && errLen) snprintf(err, errLen, "steps must be an array");
+            return false;
+        }
+        phases = doc["steps"].as<JsonArray>();
+    }
+    if (!phases.isNull() && phases.size() > SB_MAX_PHASES) {
+        if (err && errLen) snprintf(err, errLen, "too many phases (max %u)", (unsigned)SB_MAX_PHASES);
+        return false;
+    }
     if (!phases.isNull() && phases.size() > 0) {
-        const int n = (int)min<size_t>(phases.size(), SB_MAX_PHASES);
+        const int n = (int)phases.size();
         float lastSetVal = 0.0f;
 
         for (int i = 0; i < n; ++i) {
-            JsonObject po = phases[i];
+            if (!phases[i].is<JsonObject>()) {
+                if (err && errLen) snprintf(err, errLen, "phase %d must be an object", i + 1);
+                return false;
+            }
+            JsonObject po = phases[i].as<JsonObject>();
             Phase& ph = p.phases[i];
             strlcpy(ph.name, po["name"] | "Phase", sizeof(ph.name));
 
-            // Determine Mode (support native mode, pump object, pump string)
+            // Validate transition container and transition.type independently of target representation
+            // so unsupported transition semantics or malformed containers can never be ignored.
+            bool hasTransition = false;
+            JsonObject trObj;
+            bool hasTransType = false;
+            bool transTypeLinear = false;
+            if (po.containsKey("transition") && !po["transition"].isNull()) {
+                if (!po["transition"].is<JsonObject>()) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d transition must be an object", i + 1);
+                    return false;
+                }
+                hasTransition = true;
+                trObj = po["transition"].as<JsonObject>();
+                if (trObj.containsKey("type") && !trObj["type"].isNull()) {
+                    const char* tt = trObj["type"].is<const char*>() ? trObj["type"].as<const char*>() : nullptr;
+                    if (!tt) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid transition.type", i + 1);
+                        return false;
+                    }
+                    if (strcasecmp(tt, "linear") == 0) {
+                        hasTransType = true;
+                        transTypeLinear = true;
+                    } else if (strcasecmp(tt, "instant") == 0) {
+                        hasTransType = true;
+                        transTypeLinear = false;
+                    } else {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has unsupported transition.type '%s'", i + 1, tt);
+                        return false;
+                    }
+                }
+            }
+            if (po.containsKey("targets") && !po["targets"].isNull() && !po["targets"].is<JsonArray>()) {
+                if (err && errLen) snprintf(err, errLen, "phase %d targets must be an array", i + 1);
+                return false;
+            }
+            if (po.containsKey("stopConditions") && !po["stopConditions"].isNull() &&
+                !po["stopConditions"].is<JsonObject>()) {
+                if (err && errLen) snprintf(err, errLen, "phase %d stopConditions must be an object", i + 1);
+                return false;
+            }
+
+            // Determine Mode (support native mode, pump object, pump string); reject unknown modes
             if (po.containsKey("pump")) {
                 if (po["pump"].is<JsonObject>()) {
-                    const char* pt = po["pump"]["target"] | "pressure";
-                    ph.mode = (strcasecmp(pt, "flow") == 0) ? PhaseMode::FLOW : PhaseMode::PRESSURE;
+                    if (po["pump"].containsKey("target")) {
+                        const char* pt = po["pump"]["target"].as<const char*>();
+                        if (!parsePhaseMode(pt, ph.mode)) {
+                            if (err && errLen) snprintf(err, errLen, "phase %d has unsupported pump target '%s'",
+                                                        i + 1, pt ? pt : "");
+                            return false;
+                        }
+                    } else {
+                        ph.mode = PhaseMode::PRESSURE;
+                    }
                 } else if (po["pump"].is<const char*>()) {
                     const char* pt = po["pump"].as<const char*>();
-                    ph.mode = (strcasecmp(pt, "flow") == 0) ? PhaseMode::FLOW : PhaseMode::PRESSURE;
+                    if (!parsePhaseMode(pt, ph.mode)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has unsupported pump mode '%s'",
+                                                    i + 1, pt ? pt : "");
+                        return false;
+                    }
                 } else {
-                    ph.mode = PhaseMode::PRESSURE;
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid pump field", i + 1);
+                    return false;
+                }
+            } else if (po.containsKey("mode") || po.containsKey("type")) {
+                const char* m = po.containsKey("mode") ? po["mode"].as<const char*>() : po["type"].as<const char*>();
+                if (!parsePhaseMode(m, ph.mode)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has unsupported mode '%s'",
+                                                i + 1, m ? m : "");
+                    return false;
                 }
             } else {
-                const char* m = po["mode"] | (po["type"] | "pressure");
-                if (strcasecmp(m, "flow") == 0) {
-                    ph.mode = PhaseMode::FLOW;
-                } else if (strcasecmp(m, "power") == 0) {
-                    ph.mode = PhaseMode::POWER;
-                } else if (strcasecmp(m, "pause") == 0) {
-                    ph.mode = PhaseMode::PAUSE;
-                } else {
-                    ph.mode = PhaseMode::PRESSURE;
+                ph.mode = PhaseMode::PRESSURE;
+            }
+
+            // Curve parsing: default LINEAR when omitted; reject unsupported curve names.
+            ph.curve = Curve::LINEAR;
+            if (po.containsKey("curve") && !po["curve"].isNull()) {
+                const char* cv = po["curve"].as<const char*>();
+                if (!cv || !parseCurve(cv, ph.curve)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has unsupported curve '%s'",
+                                                i + 1, cv ? cv : "");
+                    return false;
                 }
             }
 
-            // Curve parsing
-            parseCurve(po["curve"] | "linear", ph.curve);
-
             // Determine Start and End values (support native startVal/endVal, pump object, or target object)
+            bool durationSetFromTarget = false;
+            bool singleSetpointFormat  = false;
             if (po.containsKey("target") && po["target"].is<JsonObject>()) {
                 // Compound target { start, end, curve, time }
                 JsonObject bpt = po["target"].as<JsonObject>();
-                ph.startVal = bpt.containsKey("start") ? bpt["start"].as<float>() : 0.0f;
-                ph.endVal   = bpt.containsKey("end") ? bpt["end"].as<float>() : ph.startVal;
-                parseCurve(bpt["curve"] | "linear", ph.curve);
-                if (bpt.containsKey("time")) {
-                    ph.transition.durationSec = bpt["time"].as<float>() / 1000.0f;
+                if (bpt.containsKey("start")) {
+                    if (!readFloat(bpt["start"], ph.startVal)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid target.start", i + 1);
+                        return false;
+                    }
+                } else {
+                    ph.startVal = 0.0f;
                 }
-            } else if (po.containsKey("pump") && po["pump"].is<JsonObject>()) {
-                // Imported pump object { target, pressure, flow }
-                JsonObject gp = po["pump"].as<JsonObject>();
-                float v = (ph.mode == PhaseMode::FLOW || ph.mode == PhaseMode::POWER) ? (gp["flow"] | 0.0f) : (gp["pressure"] | 0.0f);
-                ph.startVal = v;
-                ph.endVal   = v;
-                // An imported linear transition ramps from the previous setpoint
-                if (po.containsKey("transition") && po["transition"].is<JsonObject>()) {
-                    const char* tt = po["transition"]["type"] | "instant";
-                    if (strcasecmp(tt, "linear") == 0 && i > 0) {
-                        ph.startVal = lastSetVal;
-                        ph.endVal   = v;
-                        ph.curve    = Curve::LINEAR;
+                if (bpt.containsKey("end")) {
+                    if (!readFloat(bpt["end"], ph.endVal)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid target.end", i + 1);
+                        return false;
+                    }
+                } else {
+                    ph.endVal = ph.startVal;
+                }
+                if (bpt.containsKey("curve") && !bpt["curve"].isNull()) {
+                    const char* cv = bpt["curve"].as<const char*>();
+                    if (!cv || !parseCurve(cv, ph.curve)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has unsupported target.curve '%s'",
+                                                    i + 1, cv ? cv : "");
+                        return false;
                     }
                 }
-            } else if (po.containsKey("target")) {
-                float v = po["target"].as<float>();
+                if (bpt.containsKey("time") && !bpt["time"].isNull()) {
+                    float timeMs = 0.0f;
+                    if (!readFloat(bpt["time"], timeMs)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid target.time", i + 1);
+                        return false;
+                    }
+                    ph.transition.durationSec = timeMs / 1000.0f;
+                    durationSetFromTarget = true;
+                }
+            } else if (po.containsKey("pump") && po["pump"].is<JsonObject>()) {
+                // Imported pump object { target, pressure, flow, power }
+                JsonObject gp = po["pump"].as<JsonObject>();
+                float v = 0.0f;
+                if (ph.mode == PhaseMode::PAUSE) {
+                    v = 0.0f;
+                } else if (ph.mode == PhaseMode::POWER) {
+                    JsonVariantConst pv;
+                    if (gp.containsKey("power"))      pv = gp["power"].as<JsonVariantConst>();
+                    else if (gp.containsKey("duty"))  pv = gp["duty"].as<JsonVariantConst>();
+                    else if (gp.containsKey("value")) pv = gp["value"].as<JsonVariantConst>();
+                    if (pv.isNull() || !readFloat(pv, v)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d power target requires numeric power/value", i + 1);
+                        return false;
+                    }
+                } else if (ph.mode == PhaseMode::FLOW) {
+                    JsonVariantConst fv;
+                    if (gp.containsKey("flow"))       fv = gp["flow"].as<JsonVariantConst>();
+                    else if (gp.containsKey("value")) fv = gp["value"].as<JsonVariantConst>();
+                    if (fv.isNull() || !readFloat(fv, v)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d flow target requires numeric flow/value", i + 1);
+                        return false;
+                    }
+                } else {
+                    JsonVariantConst prv;
+                    if (gp.containsKey("pressure"))   prv = gp["pressure"].as<JsonVariantConst>();
+                    else if (gp.containsKey("value")) prv = gp["value"].as<JsonVariantConst>();
+                    if (prv.isNull() || !readFloat(prv, v)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d pressure target requires numeric pressure/value", i + 1);
+                        return false;
+                    }
+                }
                 ph.startVal = v;
                 ph.endVal   = v;
+                singleSetpointFormat = true;
+            } else if (po.containsKey("target")) {
+                float v = 0.0f;
+                if (!readFloat(po["target"], v)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid target", i + 1);
+                    return false;
+                }
+                ph.startVal = v;
+                ph.endVal   = v;
+                singleSetpointFormat = true;
             } else {
-                ph.startVal = po.containsKey("startVal") ? po["startVal"].as<float>() : (po["value"] | 0.0f);
-                ph.endVal   = po.containsKey("endVal") ? po["endVal"].as<float>() : (po["value"] | ph.startVal);
+                if (po.containsKey("startVal")) {
+                    if (!readFloat(po["startVal"], ph.startVal)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid startVal", i + 1);
+                        return false;
+                    }
+                } else if (po.containsKey("value")) {
+                    if (!readFloat(po["value"], ph.startVal)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid value", i + 1);
+                        return false;
+                    }
+                } else {
+                    ph.startVal = 0.0f;
+                }
+                if (po.containsKey("endVal")) {
+                    if (!readFloat(po["endVal"], ph.endVal)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid endVal", i + 1);
+                        return false;
+                    }
+                } else if (po.containsKey("value")) {
+                    ph.endVal = ph.startVal;
+                } else {
+                    ph.endVal = ph.startVal;
+                }
             }
 
-            // Smooth ramp mapping
-            if (po.containsKey("ramp")) {
-                const char* rm = po["ramp"] | "instant";
+            // Apply validated transition.type consistently across all target representations.
+            if (hasTransType) {
+                if (transTypeLinear) {
+                    if (singleSetpointFormat && i > 0) ph.startVal = lastSetVal;
+                    ph.curve = Curve::LINEAR;
+                } else {
+                    ph.curve = Curve::INSTANT;
+                }
+            }
+
+            if (!isfinite(ph.startVal) || !isfinite(ph.endVal)) {
+                if (err && errLen) snprintf(err, errLen, "phase %d has non-finite target value", i + 1);
+                return false;
+            }
+            if (ph.startVal < 0.0f || ph.endVal < 0.0f) {
+                if (err && errLen) snprintf(err, errLen, "phase %d has negative target value", i + 1);
+                return false;
+            }
+            if (ph.mode == PhaseMode::PAUSE) {
+                // Pause phases carry no setpoint; existing profiles may store the
+                // previous phase's value here. Normalise instead of rejecting.
+                ph.startVal = 0.0f;
+                ph.endVal   = 0.0f;
+            }
+            const float maxVal = (ph.mode == PhaseMode::POWER) ? 100.0f
+                               : (ph.mode == PhaseMode::FLOW)  ? 15.0f
+                                                               : 16.0f;
+            if (ph.mode != PhaseMode::PAUSE && (ph.startVal > maxVal || ph.endVal > maxVal)) {
+                if (err && errLen) snprintf(err, errLen, "phase %d target exceeds mode max (%.0f)", i + 1, maxVal);
+                return false;
+            }
+
+            // Smooth ramp mapping: reject unknown ramp values.
+            if (po.containsKey("ramp") && !po["ramp"].isNull()) {
+                const char* rm = po["ramp"].as<const char*>();
+                if (!rm) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid ramp field", i + 1);
+                    return false;
+                }
                 if (strcasecmp(rm, "smooth") == 0) ph.curve = Curve::EASE_IN_OUT;
                 else if (strcasecmp(rm, "instant") == 0) ph.curve = Curve::INSTANT;
+                else if (strcasecmp(rm, "linear") == 0) ph.curve = Curve::LINEAR;
+                else {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has unsupported ramp '%s'", i + 1, rm);
+                    return false;
+                }
             }
 
             lastSetVal = ph.endVal;
-            ph.maxPsmPct = (uint8_t)constrain(po["maxPsmPct"] | 100, 0, 100);
+            if (po.containsKey("maxPsmPct") && !po["maxPsmPct"].isNull()) {
+                float psmF = 0.0f;
+                if (!readFloat(po["maxPsmPct"], psmF) || psmF < 0.0f || psmF > 100.0f) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d maxPsmPct out of range (0..100)", i + 1);
+                    return false;
+                }
+                ph.maxPsmPct = (uint8_t)(psmF + 0.5f);
+            } else {
+                ph.maxPsmPct = 100;
+            }
             // Advanced limits (docs/Profiles.md): 0 or absent = no limit.
-            ph.flowLimit     = constrain(po["flowLimit"] | 0.0f, 0.0f, 12.0f);
-            ph.pressureLimit = constrain(po["pressureLimit"] | 0.0f, 0.0f, 15.0f);
+            float rawFlowLim = 0.0f;
+            float rawPresLim = 0.0f;
+            if (po.containsKey("flowLimit") && !po["flowLimit"].isNull()) {
+                if (!readFloat(po["flowLimit"], rawFlowLim) || rawFlowLim < 0.0f || rawFlowLim > 12.0f) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d flowLimit out of range (0..12)", i + 1);
+                    return false;
+                }
+            }
+            if (po.containsKey("pressureLimit") && !po["pressureLimit"].isNull()) {
+                if (!readFloat(po["pressureLimit"], rawPresLim) || rawPresLim < 0.0f || rawPresLim > 15.0f) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d pressureLimit out of range (0..15)", i + 1);
+                    return false;
+                }
+            }
+            ph.flowLimit     = rawFlowLim;
+            ph.pressureLimit = rawPresLim;
 
             // Duration
-            if (po.containsKey("duration")) {
-                ph.transition.durationSec = po["duration"].as<float>();
-            } else if (po.containsKey("durationSec")) {
-                ph.transition.durationSec = po["durationSec"].as<float>();
-            } else if (po.containsKey("transition") && po["transition"].is<JsonObject>() && po["transition"].containsKey("durationSec")) {
-                ph.transition.durationSec = po["transition"]["durationSec"].as<float>();
-            } else if (po.containsKey("stopConditions") && po["stopConditions"].is<JsonObject>() && po["stopConditions"].containsKey("time")) {
-                ph.transition.durationSec = po["stopConditions"]["time"].as<float>() / 1000.0f;
-            } else if (ph.transition.durationSec <= 0.0f) {
+            if (po.containsKey("duration") && !po["duration"].isNull()) {
+                if (!readFloat(po["duration"], ph.transition.durationSec)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid duration", i + 1);
+                    return false;
+                }
+            } else if (po.containsKey("durationSec") && !po["durationSec"].isNull()) {
+                if (!readFloat(po["durationSec"], ph.transition.durationSec)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid durationSec", i + 1);
+                    return false;
+                }
+            } else if (po.containsKey("transition") && po["transition"].is<JsonObject>() &&
+                       po["transition"].containsKey("durationSec") && !po["transition"]["durationSec"].isNull()) {
+                if (!readFloat(po["transition"]["durationSec"], ph.transition.durationSec)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid transition.durationSec", i + 1);
+                    return false;
+                }
+            } else if (po.containsKey("stopConditions") && po["stopConditions"].is<JsonObject>() &&
+                       po["stopConditions"].containsKey("time") && !po["stopConditions"]["time"].isNull()) {
+                float timeMs = 0.0f;
+                if (!readFloat(po["stopConditions"]["time"], timeMs)) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid stopConditions.time", i + 1);
+                    return false;
+                }
+                ph.transition.durationSec = timeMs / 1000.0f;
+            } else if (!durationSetFromTarget) {
                 ph.transition.durationSec = 5.0f;
+            }
+            if (!isfinite(ph.transition.durationSec) || ph.transition.durationSec < 0.0f ||
+                ph.transition.durationSec > 120.0f) {
+                if (err && errLen) snprintf(err, errLen, "phase %d duration out of range (0..120 s)", i + 1);
+                return false;
             }
 
             ph.transition.logic = TriggerLogic::OR;
-            if (po.containsKey("transition") && po["transition"].is<JsonObject>()) {
-                const char* log = po["transition"]["logic"] | "OR";
-                if (strcasecmp(log, "AND") == 0) ph.transition.logic = TriggerLogic::AND;
+            if (po.containsKey("transition") && po["transition"].is<JsonObject>() &&
+                po["transition"].containsKey("logic") && !po["transition"]["logic"].isNull()) {
+                const char* log = po["transition"]["logic"].as<const char*>();
+                if (!log) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid transition.logic", i + 1);
+                    return false;
+                }
+                if (strcasecmp(log, "AND") == 0) {
+                    ph.transition.logic = TriggerLogic::AND;
+                } else if (strcasecmp(log, "OR") == 0) {
+                    ph.transition.logic = TriggerLogic::OR;
+                } else {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has unsupported transition logic '%s'", i + 1, log);
+                    return false;
+                }
             }
 
             // Triggers collection
             uint8_t tc = 0;
 
             // 1. Native triggers
-            if (po.containsKey("transition") && po["transition"].is<JsonObject>() && po["transition"].containsKey("triggers")) {
-                JsonArray trigs = po["transition"]["triggers"].as<JsonArray>();
-                for (JsonObject t : trigs) {
-                    if (tc >= SB_MAX_TRIGGERS) break;
-                    TriggerType tt;
-                    if (parseTriggerType(t["type"] | "", tt)) {
-                        p.phases[i].transition.triggers[tc].type  = tt;
-                        p.phases[i].transition.triggers[tc].value = t["value"] | 0.0f;
-                        tc++;
+            if (hasTransition && trObj.containsKey("triggers") && !trObj["triggers"].isNull()) {
+                if (!trObj["triggers"].is<JsonArray>()) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d transition.triggers must be an array", i + 1);
+                    return false;
+                }
+                JsonArray trigs = trObj["triggers"].as<JsonArray>();
+                uint8_t trigIdx = 0;
+                for (JsonVariant tvVar : trigs) {
+                    trigIdx++;
+                    if (!tvVar.is<JsonObject>()) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d trigger %u must be an object", i + 1, (unsigned)trigIdx);
+                        return false;
                     }
+                    JsonObject t = tvVar.as<JsonObject>();
+                    if (tc >= SB_MAX_TRIGGERS) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d exceeds max %u triggers", i + 1, (unsigned)SB_MAX_TRIGGERS);
+                        return false;
+                    }
+                    TriggerType tt;
+                    const char* tType = t["type"].is<const char*>() ? t["type"].as<const char*>() : "";
+                    if (!parseTriggerType(tType, tt)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has unsupported trigger '%s'", i + 1, tType);
+                        return false;
+                    }
+                    float tv = 0.0f;
+                    if (!readFloat(t["value"], tv) || !triggerValueValid(tt, tv)) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d trigger '%s' value out of range", i + 1, tType);
+                        return false;
+                    }
+                    p.phases[i].transition.triggers[tc].type  = tt;
+                    p.phases[i].transition.triggers[tc].value = tv;
+                    tc++;
                 }
             }
 
-            // 2. Imported `targets` array
+            // 2. Imported `targets` array (already validated as JsonArray above when present)
             if (po.containsKey("targets") && po["targets"].is<JsonArray>()) {
-                for (JsonObject gt : po["targets"].as<JsonArray>()) {
-                    if (tc >= SB_MAX_TRIGGERS) break;
-                    const char* gtt = gt["type"] | "";
-                    const char* op  = gt["operator"] | "gte";
-                    float val = gt["value"] | 0.0f;
+                uint8_t tgtIdx = 0;
+                for (JsonVariant gtVar : po["targets"].as<JsonArray>()) {
+                    tgtIdx++;
+                    if (!gtVar.is<JsonObject>()) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d target %u must be an object", i + 1, (unsigned)tgtIdx);
+                        return false;
+                    }
+                    JsonObject gt = gtVar.as<JsonObject>();
+                    if (tc >= SB_MAX_TRIGGERS) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d exceeds max %u triggers", i + 1, (unsigned)SB_MAX_TRIGGERS);
+                        return false;
+                    }
+                    const char* gtt = gt["type"].is<const char*>() ? gt["type"].as<const char*>() : "";
+                    bool isGte = true;
+                    bool isLte = false;
+                    if (gt.containsKey("operator") && !gt["operator"].isNull()) {
+                        const char* op = gt["operator"].as<const char*>();
+                        isGte = op && (strcasecmp(op, "gte") == 0 || strcasecmp(op, "ge") == 0 || strcmp(op, ">=") == 0);
+                        isLte = op && (strcasecmp(op, "lte") == 0 || strcasecmp(op, "le") == 0 || strcmp(op, "<=") == 0);
+                        if (!isGte && !isLte) {
+                            if (err && errLen) snprintf(err, errLen, "phase %d has unsupported operator '%s'",
+                                                        i + 1, op ? op : "");
+                            return false;
+                        }
+                    }
+                    float val = 0.0f;
+                    if (!readFloat(gt["value"], val) || val < 0.0f) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid target value", i + 1);
+                        return false;
+                    }
 
                     if (strcasecmp(gtt, "pressure") == 0) {
-                        p.phases[i].transition.triggers[tc].type = (strcasecmp(op, "lte") == 0) ? TriggerType::PRESSURE_LE : TriggerType::PRESSURE_GE;
+                        const TriggerType tt = isLte ? TriggerType::PRESSURE_LE : TriggerType::PRESSURE_GE;
+                        if (!triggerValueValid(tt, val)) {
+                            if (err && errLen) snprintf(err, errLen, "phase %d pressure target exceeds 16 bar", i + 1);
+                            return false;
+                        }
+                        p.phases[i].transition.triggers[tc].type = tt;
                         p.phases[i].transition.triggers[tc].value = val;
                         tc++;
                     } else if (strcasecmp(gtt, "flow") == 0) {
-                        p.phases[i].transition.triggers[tc].type = (strcasecmp(op, "lte") == 0) ? TriggerType::FLOW_LE : TriggerType::FLOW_GE;
+                        const TriggerType tt = isLte ? TriggerType::FLOW_LE : TriggerType::FLOW_GE;
+                        if (!triggerValueValid(tt, val)) {
+                            if (err && errLen) snprintf(err, errLen, "phase %d flow target exceeds 15 ml/s", i + 1);
+                            return false;
+                        }
+                        p.phases[i].transition.triggers[tc].type = tt;
                         p.phases[i].transition.triggers[tc].value = val;
                         tc++;
                     } else if (strcasecmp(gtt, "volumetric") == 0 || strcasecmp(gtt, "weight") == 0) {
-                        p.phases[i].transition.triggers[tc].type = TriggerType::WEIGHT_GE;
+                        const TriggerType tt = isLte ? TriggerType::WEIGHT_LE : TriggerType::WEIGHT_GE;
+                        if (!triggerValueValid(tt, val)) {
+                            if (err && errLen) snprintf(err, errLen, "phase %d weight target exceeds 500 g", i + 1);
+                            return false;
+                        }
+                        p.phases[i].transition.triggers[tc].type = tt;
                         p.phases[i].transition.triggers[tc].value = val;
-                        if (val > 0.0f && p.targetWeightG <= 0.1f) p.targetWeightG = val;
+                        if (isGte && val > 0.0f && p.targetWeightG <= 0.1f) p.targetWeightG = val;
                         tc++;
+                    } else {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has unsupported target '%s'", i + 1, gtt);
+                        return false;
                     }
                 }
             }
@@ -560,24 +976,53 @@ bool ProfileEngine::parseJson(const char* json, Profile& out, char* err, size_t 
             // 3. Structured stopConditions
             if (po.containsKey("stopConditions") && po["stopConditions"].is<JsonObject>()) {
                 JsonObject sc = po["stopConditions"].as<JsonObject>();
-                if (sc.containsKey("weight") && tc < SB_MAX_TRIGGERS) {
+                if (sc.containsKey("weight") && !sc["weight"].isNull()) {
+                    if (tc >= SB_MAX_TRIGGERS) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d exceeds max %u triggers", i + 1, (unsigned)SB_MAX_TRIGGERS);
+                        return false;
+                    }
+                    float v = 0.0f;
+                    if (!readFloat(sc["weight"], v) || v < 0.0f || v > 500.0f) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid stop weight", i + 1);
+                        return false;
+                    }
                     p.phases[i].transition.triggers[tc].type  = TriggerType::WEIGHT_GE;
-                    p.phases[i].transition.triggers[tc].value = sc["weight"].as<float>();
+                    p.phases[i].transition.triggers[tc].value = v;
                     tc++;
                 }
-                if (sc.containsKey("pressure") && tc < SB_MAX_TRIGGERS) {
+                if (sc.containsKey("pressure") && !sc["pressure"].isNull()) {
+                    if (tc >= SB_MAX_TRIGGERS) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d exceeds max %u triggers", i + 1, (unsigned)SB_MAX_TRIGGERS);
+                        return false;
+                    }
+                    float v = 0.0f;
+                    if (!readFloat(sc["pressure"], v) || v < 0.0f || v > 16.0f) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d has invalid stop pressure", i + 1);
+                        return false;
+                    }
                     p.phases[i].transition.triggers[tc].type  = TriggerType::PRESSURE_GE;
-                    p.phases[i].transition.triggers[tc].value = sc["pressure"].as<float>();
+                    p.phases[i].transition.triggers[tc].value = v;
                     tc++;
                 }
             }
 
-            // 4. Standalone weight property
-            if (po.containsKey("weight") && po["weight"].as<float>() > 0.0f && tc < SB_MAX_TRIGGERS) {
-                p.phases[i].transition.triggers[tc].type  = TriggerType::WEIGHT_GE;
-                p.phases[i].transition.triggers[tc].value = po["weight"].as<float>();
-                if (p.targetWeightG <= 0.1f) p.targetWeightG = po["weight"].as<float>();
-                tc++;
+            // 4. Standalone weight property: validate even when negative or non-numeric.
+            if (po.containsKey("weight") && !po["weight"].isNull()) {
+                float w = 0.0f;
+                if (!readFloat(po["weight"], w) || w < 0.0f || w > 500.0f) {
+                    if (err && errLen) snprintf(err, errLen, "phase %d has invalid weight", i + 1);
+                    return false;
+                }
+                if (w > 0.0f) {
+                    if (tc >= SB_MAX_TRIGGERS) {
+                        if (err && errLen) snprintf(err, errLen, "phase %d exceeds max %u triggers", i + 1, (unsigned)SB_MAX_TRIGGERS);
+                        return false;
+                    }
+                    p.phases[i].transition.triggers[tc].type  = TriggerType::WEIGHT_GE;
+                    p.phases[i].transition.triggers[tc].value = w;
+                    if (p.targetWeightG <= 0.1f) p.targetWeightG = w;
+                    tc++;
+                }
             }
 
             ph.transition.triggerCount = tc;
@@ -589,8 +1034,6 @@ bool ProfileEngine::parseJson(const char* json, Profile& out, char* err, size_t 
         if (err && errLen) snprintf(err, errLen, "profile has no phases");
         return false;
     }
-    // A profile that never terminates would hold the pump open indefinitely.
-    if (p.maxTotalTimeSec < 1.0f) p.maxTotalTimeSec = 60.0f;
 
     out = p;
     return true;
@@ -635,37 +1078,188 @@ bool ProfileEngine::loadById(const char* rawId) {
         SB_LOGE("Profile '%s' not found (%s)", id, path);
         return false;
     }
-    std::string body;
-    body.reserve(f.size() + 1);
-    while (f.available()) body.push_back(f.read());
+    constexpr size_t kMaxProfileFileBytes = 16384;
+    const size_t fsize = f.size();
+    if (fsize == 0 || fsize > kMaxProfileFileBytes) {
+        f.close();
+        SB_LOGE("Profile '%s' invalid size (%u bytes)", id, (unsigned)fsize);
+        return false;
+    }
+    std::unique_ptr<char[]> body(new (std::nothrow) char[fsize + 1]);
+    if (!body) {
+        f.close();
+        SB_LOGE("Profile '%s' load failed: out of memory (%u bytes)", id, (unsigned)fsize);
+        return false;
+    }
+    const size_t nread = f.readBytes(body.get(), fsize);
+    body[nread] = '\0';
     f.close();
 
-    Profile p{};
+    std::unique_ptr<Profile> p(new (std::nothrow) Profile{});
+    if (!p) {
+        SB_LOGE("Profile '%s' load failed: out of memory", id);
+        return false;
+    }
     char err[64];
-    if (!parseJson(body.c_str(), p, err, sizeof(err))) {
+    if (!parseJson(body.get(), *p, err, sizeof(err))) {
         SB_LOGE("Profile '%s' parse failed: %s", id, err);
         return false;
     }
-    setActive(p);
+    setActive(*p);
     _dirty = false;
-    SB_LOGI("Loaded profile '%s' (%s) - %u phases", p.id, p.name, p.phaseCount);
+    SB_LOGI("Loaded profile '%s' (%s) - %u phases", p->id, p->name, p->phaseCount);
     return true;
 }
 
+namespace {
+constexpr const char* kProfileIndexTmp = "/profiles/index.tmp";
+constexpr const char* kProfileIndexBak = "/profiles/index.bak";
+
+bool readIndexActiveId(const char* path, char* out, size_t outLen) {
+    if (!path || !out || outLen == 0) return false;
+    out[0] = '\0';
+    if (!LittleFS.exists(path)) return false;
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    StaticJsonDocument<256> doc;
+    const DeserializationError jerr = deserializeJson(doc, f);
+    f.close();
+    if (jerr) return false;
+    if (!doc["active"].is<const char*>()) return false;
+    const char* id = doc["active"].as<const char*>();
+    if (!id || !*id || strlen(id) > 32) return false;
+    for (size_t i = 0; id[i] != '\0'; ++i) {
+        const char c = id[i];
+        if (!isalnum((unsigned char)c) && c != '_' && c != '-') return false;
+    }
+    strlcpy(out, id, outLen);
+    return true;
+}
+}  // namespace
+
+bool ProfileEngine::recoverActiveIndex() {
+    if (LittleFS.exists(kProfileIndexTmp)) {
+        LittleFS.remove(kProfileIndexTmp);
+    }
+    char activeId[64] = {0};
+    const bool primaryValid = readIndexActiveId(PROFILE_INDEX, activeId, sizeof(activeId));
+    if (LittleFS.exists(kProfileIndexBak)) {
+        if (!primaryValid) {
+            if (LittleFS.exists(PROFILE_INDEX)) {
+                LittleFS.remove(PROFILE_INDEX);
+            }
+            if (LittleFS.rename(kProfileIndexBak, PROFILE_INDEX)) {
+                SB_LOGW("Recovered %s from backup %s", PROFILE_INDEX, kProfileIndexBak);
+                return readIndexActiveId(PROFILE_INDEX, activeId, sizeof(activeId));
+            }
+            // Keep backup intact so a later boot or loadActive() can still read it.
+            SB_LOGE("Failed to restore %s from %s - preserving backup", PROFILE_INDEX, kProfileIndexBak);
+            return false;
+        }
+        // Primary index is confirmed valid: obsolete backup can now be removed safely.
+        LittleFS.remove(kProfileIndexBak);
+    }
+    return primaryValid;
+}
+
+bool ProfileEngine::saveActiveIndex(const char* id) {
+    if (!id || !*id) return false;
+
+    char payload[64];
+    const int n = snprintf(payload, sizeof(payload), "{\"active\":\"%s\"}", id);
+    if (n <= 0 || (size_t)n >= sizeof(payload)) return false;
+
+    File idx = LittleFS.open(kProfileIndexTmp, "w");
+    if (!idx) {
+        SB_LOGE("Failed to open %s for profile index update", kProfileIndexTmp);
+        return false;
+    }
+    const size_t w = idx.write((const uint8_t*)payload, (size_t)n);
+    idx.close();
+    if (w != (size_t)n) {
+        LittleFS.remove(kProfileIndexTmp);
+        SB_LOGE("Short write to %s (%u/%d) - previous profile index preserved",
+                kProfileIndexTmp, (unsigned)w, n);
+        return false;
+    }
+
+    if (LittleFS.rename(kProfileIndexTmp, PROFILE_INDEX)) {
+        if (LittleFS.exists(kProfileIndexBak)) {
+            LittleFS.remove(kProfileIndexBak);
+        }
+        return true;
+    }
+
+    // Backup-and-restore atomic replacement: NEVER delete kProfileIndexBak unless a verified
+    // valid primary index exists (or replacement has succeeded), so repeated filesystem failures
+    // cannot destroy the last surviving valid selection.
+    const bool hasPrimary = LittleFS.exists(PROFILE_INDEX);
+    char checkId[64] = {0};
+    const bool primaryValid = hasPrimary && readIndexActiveId(PROFILE_INDEX, checkId, sizeof(checkId));
+    const bool hasBak = LittleFS.exists(kProfileIndexBak);
+
+    if (!hasPrimary) {
+        // Direct rename failed with no primary present; preserve any existing backup untouched.
+        LittleFS.remove(kProfileIndexTmp);
+        SB_LOGE("Failed to install %s (no primary present, backup=%d preserved)",
+                PROFILE_INDEX, hasBak ? 1 : 0);
+        return false;
+    }
+
+    bool backedUp = false;
+    if (primaryValid) {
+        // Primary is confirmed valid: safe to replace any older backup with this valid primary.
+        if (hasBak && !LittleFS.remove(kProfileIndexBak)) {
+            LittleFS.remove(kProfileIndexTmp);
+            SB_LOGE("Failed to clear stale %s - previous profile index preserved", kProfileIndexBak);
+            return false;
+        }
+        backedUp = LittleFS.rename(PROFILE_INDEX, kProfileIndexBak);
+        if (!backedUp) {
+            LittleFS.remove(kProfileIndexTmp);
+            SB_LOGE("Failed to back up %s - previous profile index preserved", PROFILE_INDEX);
+            return false;
+        }
+    } else {
+        // Primary exists but is corrupt/unreadable: remove corrupt primary while preserving any
+        // surviving backup untouched.
+        if (!LittleFS.remove(PROFILE_INDEX)) {
+            LittleFS.remove(kProfileIndexTmp);
+            SB_LOGE("Failed to remove corrupt %s - backup preserved", PROFILE_INDEX);
+            return false;
+        }
+    }
+
+    if (LittleFS.rename(kProfileIndexTmp, PROFILE_INDEX)) {
+        if (LittleFS.exists(kProfileIndexBak)) {
+            LittleFS.remove(kProfileIndexBak);
+        }
+        return true;
+    }
+
+    if ((backedUp || hasBak) && LittleFS.exists(kProfileIndexBak) &&
+        !LittleFS.rename(kProfileIndexBak, PROFILE_INDEX)) {
+        SB_LOGE("Failed to restore profile index backup %s -> %s (backup preserved)",
+                kProfileIndexBak, PROFILE_INDEX);
+    }
+    LittleFS.remove(kProfileIndexTmp);
+    SB_LOGE("Failed to rename %s -> %s - previous profile index preserved",
+            kProfileIndexTmp, PROFILE_INDEX);
+    return false;
+}
+
 bool ProfileEngine::loadActive(const char* id) {
+    recoverActiveIndex();
     char want[64];
+    want[0] = '\0';
     if (id && *id) {
         strlcpy(want, id, sizeof(want));
     } else {
-        // Read /profiles/index.json -> {"active":"blooming_allonge"}
-        want[0] = '\0';
-        if (LittleFS.exists(PROFILE_INDEX)) {
-            File f = LittleFS.open(PROFILE_INDEX, "r");
-            if (f) {
-                DynamicJsonDocument doc(512);
-                deserializeJson(doc, f);
-                f.close();
-                strlcpy(want, doc["active"] | "", sizeof(want));
+        // Read /profiles/index.json -> {"active":"blooming_allonge"}, falling back to the
+        // surviving /profiles/index.bak if an earlier restore rename failed.
+        if (!readIndexActiveId(PROFILE_INDEX, want, sizeof(want))) {
+            if (readIndexActiveId(kProfileIndexBak, want, sizeof(want))) {
+                SB_LOGW("Loaded active profile '%s' from surviving backup %s", want, kProfileIndexBak);
             }
         }
     }

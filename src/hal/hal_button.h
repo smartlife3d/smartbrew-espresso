@@ -9,7 +9,9 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
 #include "config_schema.h"
 #include "pins.h"
 
@@ -42,14 +44,16 @@ public:
     // Cancels any pending/deferred pulse without altering currently executing pulse
     void cancelPending();
 
-    // Forces the output low right now (used by the OTA disarm path).
+    // Forces the output low right now (cancels current and pending pulses).
     void abort();
+    // Disarms the virtual button (sets _armed = false) and forces output low (used during OTA).
+    void disarm();
 
-    bool          busy() const           { return _busy; }
-    bool          pending() const        { return _pending; }
-    bool          isArmed() const        { return _armed; }
+    bool          busy() const           { return _busy.load(std::memory_order_acquire); }
+    bool          pending() const        { return _pending.load(std::memory_order_acquire); }
+    bool          isArmed() const        { return _armed.load(std::memory_order_acquire); }
     ButtonPurpose pendingPurpose() const { return _pendingPurpose; }
-    uint32_t      pendingAgeMs() const   { return _pending ? (millis() - _pendingRequestedMs) : 0; }
+    uint32_t      pendingAgeMs() const   { return _pending.load(std::memory_order_acquire) ? (millis() - _pendingRequestedMs) : 0; }
     uint32_t      pulses() const         { return _pulses; }
     uint32_t      blocked() const        { return _blocked; }
     uint32_t      lastPulseMs() const    { return _lastPulseMs; }
@@ -61,12 +65,14 @@ public:
 
 private:
     static void releaseCb(void* arg);
+    ButtonResult pulseWithWidth(uint32_t widthMs);
 
-    volatile bool          _busy = false;
-    volatile bool          _pending = false;
+    mutable portMUX_TYPE   _mux = portMUX_INITIALIZER_UNLOCKED;
+    std::atomic<bool>      _busy{false};
+    std::atomic<bool>      _pending{false};
     volatile ButtonPurpose _pendingPurpose = ButtonPurpose::NONE;
     volatile uint32_t      _pendingRequestedMs = 0;
-    volatile bool          _armed = false;
+    std::atomic<bool>      _armed{false};
     uint32_t               _pulses = 0;
     uint32_t               _blocked = 0;
     uint32_t               _lastPulseMs = 0;

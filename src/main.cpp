@@ -82,6 +82,11 @@ static AsyncWebServer g_http(80);
 static TaskHandle_t hCtrl = nullptr;
 static TaskHandle_t hTele = nullptr;
 static TaskHandle_t hBle  = nullptr;
+static bool         g_fsMounted = false;
+
+#ifndef SB_OTA_CONFIRM_MS
+#define SB_OTA_CONFIRM_MS 30000UL
+#endif
 
 // Serial console state
 static char     conBuf[192];
@@ -101,12 +106,16 @@ static void taskControl(void* arg) {
     TickType_t last = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(1000 / CONTROL_HZ);
 
-    // OTA rollback: the new image is flashed with Update.end(false), so it boots in PENDING_VERIFY.
-    // If the firmware does not mark itself valid within the bootloader's window, the bootloader
-    // reverts to the previous partition by itself. Mark it valid only after the control loop has
-    // run cleanly for a while.
-    const uint32_t otaConfirmAfterMs = 30000UL;
+    // OTA rollback: the new image boots in PENDING_VERIFY. If the firmware does not mark itself
+    // valid, the bootloader reverts to the previous partition on reset. Require a continuous
+    // healthy operating window of SB_OTA_CONFIRM_MS before confirming, and only set otaConfirmed
+    // once esp_ota_mark_app_valid_cancel_rollback() succeeds or is definitively unnecessary.
+    const uint32_t otaConfirmAfterMs = SB_OTA_CONFIRM_MS;
     bool otaConfirmed = false;
+    bool healthyTracking = false;
+    uint32_t healthySinceMs = 0;
+    bool hasAttemptedConfirm = false;
+    uint32_t lastConfirmAttemptMs = 0;
     uint32_t prevStartUs = 0, lastStallLogMs = 0;
 
     for (;;) {
@@ -134,16 +143,53 @@ static void taskControl(void* arg) {
                     (unsigned long)((t1 - t0) / 1000), kStage[wi], (unsigned long)(worst / 1000));
         }
 
-        if (!otaConfirmed && (uint32_t)millis() > otaConfirmAfterMs) {
-            otaConfirmed = true;   // only try once per boot
-            const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-            if (err == ESP_OK) {
-                SB_LOGI("Firmware image marked valid - OTA rollback cancelled.");
-            } else if (err == ESP_ERR_NOT_FOUND) {
-                SB_LOGI("No pending OTA rollback to cancel (image was already valid).");
+        if (!otaConfirmed) {
+            const uint32_t nowMs = (uint32_t)millis();
+            // Note: isOpenWire() is intentionally not required here because a machine without a
+            // pressure transducer fitted is a documented valid passive configuration; saturation
+            // (isOverRange), ADS1115 I2C dropout (isCommFault), and any active fault bit block it.
+            const bool healthy = g_fsMounted &&
+                                 g_psm.isArmed() &&
+                                 !g_ota.isBusy() &&
+                                 g_pressure.source() != PressureSource::NONE &&
+                                 !g_pressure.isCommFault() &&
+                                 !g_pressure.isOverRange() &&
+                                 g_brew.state() != BrewState::FAULT &&
+                                 g_brew.faults() == FAULT_NONE;
+            if (!healthy) {
+                healthyTracking = false;
             } else {
-                SB_LOGE("Could not mark the firmware image valid (%d) - the bootloader may roll "
-                        "back to the previous image on the next reset.", (int)err);
+                if (!healthyTracking) {
+                    healthyTracking = true;
+                    healthySinceMs  = nowMs;
+                }
+                const bool sustainedHealthy = healthyTracking &&
+                                              (uint32_t)(nowMs - healthySinceMs) >= otaConfirmAfterMs;
+                const bool retryDue = !hasAttemptedConfirm ||
+                                      ((uint32_t)(nowMs - lastConfirmAttemptMs) >= 5000UL);
+                if (sustainedHealthy && retryDue) {
+                    hasAttemptedConfirm  = true;
+                    lastConfirmAttemptMs = nowMs;
+                    const esp_partition_t* running = esp_ota_get_running_partition();
+                    esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
+                    if (running &&
+                        esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+                        otaState != ESP_OTA_IMG_PENDING_VERIFY) {
+                        otaConfirmed = true;
+                        SB_LOGI("Firmware image already confirmed valid (state=%d).", (int)otaState);
+                    } else {
+                        const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+                        if (err == ESP_OK) {
+                            otaConfirmed = true;
+                            SB_LOGI("Firmware image marked valid - OTA rollback cancelled.");
+                        } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_NOT_SUPPORTED) {
+                            otaConfirmed = true;
+                            SB_LOGI("No pending OTA rollback to cancel (err=%d).", (int)err);
+                        } else {
+                            SB_LOGE("Could not mark firmware image valid (%d) - will retry in 5 s.", (int)err);
+                        }
+                    }
+                }
             }
         }
 
@@ -188,6 +234,11 @@ static void taskTelemetry(void* arg) {
                     g_history.saveShot();
                     g_web.broadcastShotSummary(evt.shotDurationMs, evt.doseG);
                     g_aux.onShotEnd((uint16_t)evt.shotDurationMs, evt.peakBar, evt.doseG);
+                    break;
+                case EventType::PROFILE_ACTIVATED:
+                    if (evt.reason[0]) {
+                        ProfileEngine::saveActiveIndex(evt.reason);
+                    }
                     break;
                 case EventType::STATE_CHANGED:
                 case EventType::FAULT_SET:
@@ -516,6 +567,7 @@ static void handleConsoleLine(char* line) {
 
 #if defined(SB_BENCH) && (SB_BENCH != 0)
     if (strcasecmp(c0, "duty") == 0) {
+        if (g_ota.isBusy()) { conPrint("ERR: OTA update in progress"); return; }
         const float pct = n > 1 ? atof(tok[1]) : 0.0f;
         g_brew.setManualPower(pct);
         SB_LOGI("Duty forced to %.1f %% (BYPASSES the PID - this is a jig command, never use it "
@@ -523,6 +575,7 @@ static void handleConsoleLine(char* line) {
         return;
     }
     if (strcasecmp(c0, "btn") == 0) {
+        if (g_ota.isBusy()) { conPrint("ERR: OTA update in progress"); return; }
         // `btn` presses for the configured length; `btn <ms>` holds the button for up to 30 s, so
         // the opto wiring can be measured with a slow multimeter. Never use the long form on a
         // machine whose logic reads a long press as a different command.
@@ -541,35 +594,49 @@ static void handleConsoleLine(char* line) {
     if (strcasecmp(c0, "disarm") == 0) {
         g_brew.requestStop("console disarm");
         g_psm.disarm();
-        g_button.abort();
+        g_button.disarm();
         SB_LOGE("Power stage DISARMED. Type 'arm' to re-enable.");
         return;
     }
     if (strcasecmp(c0, "arm") == 0) {
-        g_psm.arm();
-        g_button.begin();
-        SB_LOGI("Power stage ARMED.");
+        if (g_ota.isBusy() || !g_brew.requestArm()) {
+            conPrint("ERR: cannot arm power stage while OTA update or brew operation is active");
+            return;
+        }
+        SB_LOGI("Power stage arm queued on Core 1 (gate released only when IDLE and free of safety holds).");
         return;
     }
 
     // ---- pressure -------------------------------------------------------------------------------
 #if defined(SB_BENCH) && (SB_BENCH != 0)
     if (strcasecmp(c0, "sim") == 0) {
+        if (g_ota.isBusy()) { conPrint("ERR: OTA update in progress"); return; }
+        if (g_brew.state() != BrewState::IDLE) {
+            conPrint("ERR: cannot toggle sim while machine is active");
+            return;
+        }
         const bool on = n > 1 && (strcasecmp(tok[1], "on") == 0 || strcmp(tok[1], "1") == 0);
         g_brew.setSimulationMode(on);
         SB_LOGI("Simulation mode %s.", on ? "ENGAGED - virtual extraction flow active" : "released");
         return;
     }
     if (strcasecmp(c0, "press") == 0) {
+        if (g_ota.isBusy() || !g_brew.simulationMode()) {
+            conPrint("ERR: enable controller simulation ('sim on') before injecting synthetic pressure");
+            return;
+        }
         const float bar = n > 1 ? atof(tok[1]) : 0.0f;
-        if (!g_pressure.simulator()) g_pressure.setSimulator(true);
-        g_pressure.setSimBar(bar);
-        SB_LOGI("Simulated pressure now %.2f bar", bar);
+        if (g_brew.setSimPressure(bar)) {
+            SB_LOGI("Simulated pressure now %.2f bar (SIM mode)", bar < 0.0f ? 0.0f : bar);
+        } else {
+            conPrint("ERR: synthetic pressure injection rejected");
+        }
         return;
     }
     if (strcasecmp(c0, "zero") == 0) {
-        if (g_brew.state() != BrewState::IDLE) {
-            conPrint("ERR: cannot calibrate zero while active (state != IDLE)");
+        if (g_brew.state() != BrewState::IDLE || g_brew.simulationMode() ||
+            g_psm.acPowerPresent() || g_ota.isBusy()) {
+            conPrint("ERR: cannot calibrate zero while active, simulating, pumping, or updating");
             return;
         }
         if (g_pressure.isCalibrating()) {
@@ -592,9 +659,16 @@ static void handleConsoleLine(char* line) {
     if (strcasecmp(c0, "next") == 0)  { g_brew.requestNextPhase(); return; }
 #if defined(SB_BENCH) && (SB_BENCH != 0)
     if (strcasecmp(c0, "weight") == 0) {
+        if (g_ota.isBusy() || !g_brew.simulationMode()) {
+            conPrint("ERR: enable controller simulation ('sim on') before injecting synthetic weight");
+            return;
+        }
         const float g = n > 1 ? atof(tok[1]) : 0.0f;
-        g_brew.setSimWeight(g);
-        SB_LOGI("Injected scale reading %.1f g", g);
+        if (g_brew.setSimWeight(g)) {
+            SB_LOGI("Injected scale reading %.1f g (SIM mode)", g);
+        } else {
+            conPrint("ERR: synthetic weight injection rejected");
+        }
         return;
     }
     if (strcasecmp(c0, "set") == 0) {
@@ -613,12 +687,7 @@ static void handleConsoleLine(char* line) {
     if (strcasecmp(c0, "profiles") == 0) { listProfiles(); return; }
     if (strcasecmp(c0, "use") == 0) {
         if (n > 1 && g_brew.loadProfile(tok[1])) {
-            File idx = LittleFS.open("/profiles/index.json.tmp", "w");
-            if (idx) {
-                idx.printf("{\"active\":\"%s\"}", tok[1]);
-                idx.close();
-                LittleFS.rename("/profiles/index.json.tmp", "/profiles/index.json");
-            }
+            // /profiles/index.json is persisted by Core 0 on EventType::PROFILE_ACTIVATED once Core 1 confirms activation.
             printPhaseTable();
         } else {
             SB_LOGE("Usage: use <id>");
@@ -689,6 +758,21 @@ static void handleConsoleLine(char* line) {
         return;
     }
     if (strcasecmp(c0, "scan") == 0) {
+        auto wifiAuthModeName = [](wifi_auth_mode_t m) -> const char* {
+            switch (m) {
+                case WIFI_AUTH_OPEN:            return "OPEN";
+                case WIFI_AUTH_WEP:             return "WEP";
+                case WIFI_AUTH_WPA_PSK:         return "WPA_PSK";
+                case WIFI_AUTH_WPA2_PSK:        return "WPA2_PSK";
+                case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA_WPA2_PSK";
+                case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2_ENT";
+                case WIFI_AUTH_WPA3_PSK:        return "WPA3_PSK";
+                case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2_WPA3_PSK";
+                case WIFI_AUTH_OWE:             return "OWE";
+                case WIFI_AUTH_UNKNOWN:         return "UNKNOWN";
+                default:                        return "OTHER";
+            }
+        };
         SB_LOGI("Scanning 2.4 GHz Wi-Fi networks...");
         const int16_t nNet = WiFi.scanNetworks(false, true);
         if (nNet <= 0) {
@@ -696,9 +780,10 @@ static void handleConsoleLine(char* line) {
         } else {
             SB_LOGI("Found %d network(s):", (int)nNet);
             for (int16_t i = 0; i < nNet; i++) {
-                SB_LOGI("  [%2d] %-30s RSSI:%4d dBm  CH:%2d  %s",
-                        (int)(i + 1), WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i),
-                        WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "OPEN" : "SECURE");
+                SB_LOGI("  [%2d] %-24s %s  RSSI:%4d dBm  CH:%2d  %s",
+                        (int)(i + 1), WiFi.SSID(i).c_str(), WiFi.BSSIDstr(i).c_str(),
+                        (int)WiFi.RSSI(i), (int)WiFi.channel(i),
+                        wifiAuthModeName(WiFi.encryptionType(i)));
             }
         }
         WiFi.scanDelete();
@@ -743,9 +828,11 @@ static bool mountLittleFS(bool formatOnFail = true) {
 
 static void seedFilesystem() {
     if (!mountLittleFS(true)) {
+        g_fsMounted = false;
         SB_LOGE("LittleFS mount failed even after format.");
         return;
     }
+    g_fsMounted = true;
 
     // Seed default profiles on first boot.
     if (!LittleFS.exists("/profiles")) LittleFS.mkdir("/profiles");
@@ -823,6 +910,7 @@ static void seedFilesystem() {
         SB_LOGI("Profile %s %s (seed v%d)", pPath, why, ProfileEngine::SB_SEED_PROFILE_VERSION);
     }
 
+    const bool indexValid = ProfileEngine::recoverActiveIndex();
     if (retiredRemoved && LittleFS.exists("/profiles/index.json")) {
         File idx = LittleFS.open("/profiles/index.json", "r");
         String activeId;
@@ -842,15 +930,13 @@ static void seedFilesystem() {
                 }
             }
             if (matchesRetired && !LittleFS.exists(String("/profiles/") + activeId + ".json")) {
-                File f = LittleFS.open("/profiles/index.json", "w");
-                if (f) { f.print("{\"active\":\"classic_9bar\"}"); f.close(); }
+                ProfileEngine::saveActiveIndex("classic_9bar");
                 SB_LOGI("Active profile reset to classic_9bar after removing retired preset '%s'", activeId.c_str());
             }
         }
     }
-    if (!LittleFS.exists("/profiles/index.json")) {
-        File f = LittleFS.open("/profiles/index.json", "w");
-        if (f) { f.print("{\"active\":\"classic_9bar\"}"); f.close(); }
+    if (!indexValid && !LittleFS.exists("/profiles/index.json") && !LittleFS.exists("/profiles/index.bak")) {
+        ProfileEngine::saveActiveIndex("classic_9bar");
     }
     if (!LittleFS.exists("/history")) LittleFS.mkdir("/history");
 }
@@ -941,11 +1027,18 @@ void setup() {
 
     // ---- tasks ----------------------------------------------------------------------------------------
     // Core 1: dedicated real-time control loop (PSM + PID + safety)
-    xTaskCreatePinnedToCore(taskControl,   "ctrl", 6144, nullptr, 5, &hCtrl, 1);
+    if (xTaskCreatePinnedToCore(taskControl,   "ctrl", 8192, nullptr, 5, &hCtrl, 1) != pdPASS) {
+        g_psm.disarm();
+        SB_LOGE("FATAL: failed to create Core 1 control task - power stage disarmed");
+    }
     // Core 0: telemetry broadcast (WebSocket + UART1)
-    xTaskCreatePinnedToCore(taskTelemetry, "tele", 6144, nullptr, 3, &hTele, 0);
+    if (xTaskCreatePinnedToCore(taskTelemetry, "tele", 6144, nullptr, 3, &hTele, 0) != pdPASS) {
+        SB_LOGE("Failed to create Core 0 telemetry task");
+    }
     // Core 0: BLE scale state machine (blocking NimBLE client calls live here, not in "tele")
-    xTaskCreatePinnedToCore(taskBle,       "ble",  8192, nullptr, 2, &hBle,  0);
+    if (xTaskCreatePinnedToCore(taskBle,       "ble",  8192, nullptr, 2, &hBle,  0) != pdPASS) {
+        SB_LOGE("Failed to create Core 0 BLE task");
+    }
 
     SB_BANNER("");
     SB_LOGI("Tasks: ctrl(Core 1, 100Hz) tele(Core 0, 20/10/2 Hz) ble(Core 0, 20 Hz) loop(Core 1, services) - running.");

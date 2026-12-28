@@ -6,6 +6,7 @@
 #include "logger.h"
 #include "network/aux_bridge.h"
 #include "scale/scale_manager.h"
+#include "hal/hal_psm.h"
 #include "brew_controller.h"
 
 #include <WiFi.h>
@@ -15,6 +16,7 @@
 #include <esp_mac.h>
 #include <esp_netif.h>
 #include <esp_event.h>
+#include <esp_task_wdt.h>
 
 namespace {
 Preferences wifiPrefs;
@@ -82,7 +84,11 @@ void WifiPortal::begin(AsyncWebServer* http, const char* apSsidPrefix) {
         sb_usb_phy_keepalive();
         if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
             const uint8_t r = info.wifi_sta_disconnected.reason;
-            SB_LOGW("Wi-Fi STA disconnected (reason %d: %s)", r, wifiDisconnectReasonName(r));
+            const uint8_t* b = info.wifi_sta_disconnected.bssid;
+            SB_LOGW("Wi-Fi STA disconnected (reason %d: %s, bssid %02X:%02X:%02X:%02X:%02X:%02X, rssi %d)",
+                    r, wifiDisconnectReasonName(r),
+                    b[0], b[1], b[2], b[3], b[4], b[5],
+                    (int)info.wifi_sta_disconnected.rssi);
             g_wifi.recordDisconnect(r);
         } else if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
             SB_LOGI("Wi-Fi STA associated with AP on channel %d", info.wifi_sta_connected.channel);
@@ -143,12 +149,32 @@ void WifiPortal::startSTA() {
     _lastRetry = millis();
     _lastDisconnectReason = 0;
     sb_usb_phy_keepalive();
-    WiFi.mode(WIFI_STA);
+    WiFi.persistent(false);
+    if (!WiFi.mode(WIFI_STA)) {
+        SB_LOGW("Wi-Fi STA: WiFi.mode(WIFI_STA) failed");
+    }
+    // Arduino-ESP32 3.x starts STA asynchronously in WiFi.mode(WIFI_STA) without waiting for
+    // WIFI_EVENT_STA_START, so setSleep(false) and setTxPower() called right afterwards
+    // silently skip/fail while WiFi.STA.started() is still false (leaving TX at 20 dBm max,
+    // which triggers AUTH_EXPIRE on USB-powered ESP32-S3 boards). Wait for STA start first.
+    if (!WiFi.STA.begin(false)) {
+        SB_LOGW("Wi-Fi STA: WiFi.STA.begin(false) failed");
+    }
     sb_usb_phy_keepalive();
-    WiFi.setSleep(false);              // Keep receiver fully awake during association/handshake
-    WiFi.setTxPower(WIFI_POWER_17dBm); // Reduce peak current spikes on 3.3V rail
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(_ssid, _pass);
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    if (!WiFi.setSleep(false)) {              // Keep receiver fully awake during association/handshake
+        SB_LOGW("Wi-Fi STA: setSleep(false) failed");
+    }
+    if (!WiFi.setTxPower(WIFI_POWER_17dBm)) { // Reduce peak current spikes on 3.3V rail
+        SB_LOGW("Wi-Fi STA: setTxPower(17 dBm) failed");
+    }
+    if (!WiFi.setAutoReconnect(true)) {
+        SB_LOGW("Wi-Fi STA: setAutoReconnect(true) failed");
+    }
+    if (WiFi.begin(_ssid, _pass) == WL_CONNECT_FAILED) {
+        SB_LOGW("Wi-Fi STA: WiFi.begin('%s') failed to start", _ssid);
+    }
     SB_LOGI("Attempting connection to '%s'...", _ssid);
 }
 
@@ -163,28 +189,50 @@ void WifiPortal::startPortal() {
     strlcpy(_apSsid, ssid, sizeof(_apSsid));
 
     sb_usb_phy_keepalive();
-    WiFi.disconnect(true, true);
+    if ((WiFi.getMode() & WIFI_MODE_STA) != 0) {
+        WiFi.disconnect(true, false);
+        delay(50);
+    }
+    // Keep SoftAP config out of NVS so first boot after erase behaves identically to later boots.
+    WiFi.persistent(false);
+    if (!WiFi.mode(WIFI_AP)) {
+        SB_LOGW("SoftAP: WiFi.mode(WIFI_AP) failed");
+    }
+
+    // Open network (no password required). Start SoftAP and set HT20 first, then wait for
+    // AP_START to settle before configuring IP/DHCP/DNS/Captive Portal URI.
+    const bool ok = WiFi.softAP(ssid, nullptr, 1, 0, 4);
+    if (!WiFi.AP.bandwidth(WIFI_BW_HT20)) {
+        SB_LOGW("SoftAP: bandwidth(HT20) failed");
+    }
     delay(50);
-    WiFi.mode(WIFI_AP);
+    if (!WiFi.AP.begin()) {
+        SB_LOGW("SoftAP: WiFi.AP.begin() failed");
+    }
     sb_usb_phy_keepalive();
 
     // Turn off Wi-Fi power save mode completely.
     // iOS and Android expect immediate 802.11 association and DHCP responses;
     // modem sleep causes beacon drops, packet timeouts, and "Failed to join network".
-    WiFi.setSleep(false);
-    esp_wifi_set_ps(WIFI_PS_NONE);
-
-    // Open network (no password required).
-    // Start SoftAP interface FIRST before configuring netif DHCP options.
-    const bool ok = WiFi.softAP(ssid, nullptr, 1, 0, 4);
-    sb_usb_phy_keepalive();
-
-    WiFi.setTxPower(WIFI_POWER_17dBm);
+    if (!WiFi.setSleep(false)) {
+        SB_LOGW("SoftAP: setSleep(false) failed");
+    }
+    if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
+        SB_LOGW("SoftAP: esp_wifi_set_ps(WIFI_PS_NONE) failed");
+    }
+    if (!WiFi.setTxPower(WIFI_POWER_17dBm)) {
+        SB_LOGW("SoftAP: setTxPower(17 dBm) failed");
+    }
 
     IPAddress apIP(192, 168, 4, 1);
     IPAddress netmask(255, 255, 255, 0);
     IPAddress dhcpStart(192, 168, 4, 2);
-    WiFi.softAPConfig(apIP, apIP, netmask, dhcpStart);
+    if (!WiFi.softAPConfig(apIP, apIP, netmask, dhcpStart, apIP)) {
+        SB_LOGW("SoftAP: softAPConfig failed");
+    }
+    if (!WiFi.AP.enableDhcpCaptivePortal()) {
+        SB_LOGW("SoftAP: enableDhcpCaptivePortal failed");
+    }
 
     delay(50);
     SB_LOGI("SoftAP %s on IP %s (SSID: %s, Open / No Password)",
@@ -261,9 +309,14 @@ void WifiPortal::forgetCredentials() {
 
 // -------------------------------------------------------------------------------------------------
 void WifiPortal::loop() {
-    if (_pendingReboot != 0 && millis() >= _pendingReboot) {
-        _pendingReboot = 0;
-        ESP.restart();
+    if (_pendingReboot != 0 && (int32_t)(millis() - _pendingReboot) >= 0) {
+        // Never restart mid-brew/flush; defer until idle and disarm power stage before reboot.
+        const BrewState st = g_brew.state();
+        if (st == BrewState::IDLE || st == BrewState::FAULT) {
+            _pendingReboot = 0;
+            g_psm.disarm();
+            ESP.restart();
+        }
     }
     switch (_mode) {
         case WifiMode::CONNECTING:
@@ -377,11 +430,13 @@ void WifiPortal::checkNetworkLiveness() {
 
     bool reachable = false;
     WiFiClient probe;
-    probe.setTimeout(1200);
-    if (probe.connect(gw, 80)) {
+    probe.setTimeout(1000);
+    esp_task_wdt_reset();
+    if (probe.connect(gw, 80, 1000)) {
         reachable = true;
         probe.stop();
     }
+    esp_task_wdt_reset();
 
     if (reachable) {
         if (!_livenessEverWorked) {

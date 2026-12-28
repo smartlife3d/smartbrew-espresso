@@ -105,6 +105,7 @@ private:
     char       _profileId[40] = {0};
     char       _profileName[SB_PROFILE_NAME_LEN] = {0};
     uint8_t    _nextSlot = 0;
+    uint32_t   _nextSeq  = 1;
     bool       _ready = false;
     std::atomic<uint64_t> _wallBaseMs{0};
     std::atomic<uint32_t> _wallSyncedAtMs{0};

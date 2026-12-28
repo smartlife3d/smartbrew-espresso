@@ -14,6 +14,9 @@ public:
     // ---- profile storage -----------------------------------------------------------------------
     bool loadActive(const char* id);          // "" -> the profile flagged active in /profiles/index.json
     bool loadById(const char* id);
+    // Non-destructive backup-and-restore replacement for /profiles/index.json and boot recovery.
+    static bool saveActiveIndex(const char* id);
+    static bool recoverActiveIndex();
     bool parseJson(const char* json, Profile& out, char* err, size_t errLen);
     void setActive(const Profile& p)   { _p = p; _loaded = true; _dirty = true; }
     const Profile& profile() const    { return _p; }
@@ -27,7 +30,10 @@ public:
 
     // ---- 100 Hz tick ---------------------------------------------------------------------------
     // Returns the setpoint the PID loop should chase for this tick.
-    float tick(float pressureBar, float weightG, float flowVirt, uint32_t nowMs, bool isSimulation = false);
+    // `scaleFresh` gates WEIGHT_GE / WEIGHT_LE triggers so stale or disconnected scale data
+    // cannot advance phases.
+    float tick(float pressureBar, float weightG, float flowVirt, uint32_t nowMs,
+               bool isSimulation = false, bool scaleFresh = true);
 
     // A short human-readable description of why the last phase transition fired, e.g.
     // "weight 36.2 g >= 12.0 g". Empty until a transition has fired.
@@ -70,7 +76,8 @@ private:
     float targetForPhase(const Phase& ph, float tNorm) const;
     void  enterPhase(uint8_t idx, uint32_t nowMs = 0);
     bool  transitionSatisfied(const Transition& tr, float pressure, float weight,
-                              float flowVirt, float elapsedSec, bool isSimulation = false);
+                              float flowVirt, float elapsedSec,
+                              bool isSimulation = false, bool scaleFresh = true);
     // Works out why the transition fired and stores a short description in _transReason.
     void  buildTransitionReason(const Transition& tr, float pressure, float weight,
                                  float flowVirt, float elapsedSec, bool isSimulation = false);

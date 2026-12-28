@@ -13,6 +13,7 @@
 #include "profile_types.h"
 #include "telemetry_wire.h"
 #include "hal/hal_psm.h"
+#include "scale/scale_manager.h"
 #include "control/weight_settle.h"
 #include "pump_physics.h"
 #include "control/flow_calibration.h"
@@ -59,6 +60,8 @@ struct Telemetry {
     uint8_t  phasePct   = 0;
     uint16_t doseG      = 0;     // dose x10
     uint32_t flushRemMs = 0;     // remaining flush duration (ms) while state == FLUSHING
+    uint32_t faults     = FAULT_NONE;
+    bool     weightSettling = false;
     // True while the machine is driving the pump and no pressure transducer is detected. This is a
     // notice, not a fault: no transducer fitted is a valid configuration and the ESP32 must not cut
     // the machine's own boiler fill. It is debounced on the firmware side so it can be shown once.
@@ -80,8 +83,13 @@ enum class CmdType : uint8_t {
     CLEAR_MANUAL,
     LOAD_PROFILE,
     SET_SIM,
+    SET_SIM_WEIGHT,
+    CLEAR_SIM_WEIGHT,
+    SET_SIM_PRESSURE,
+    CLEAR_SIM_PRESSURE,
     RESET,
-    CLEAR_FAULTS
+    CLEAR_FAULTS,
+    ARM
 };
 
 struct BrewCommand {
@@ -96,7 +104,8 @@ struct BrewCommand {
 enum class EventType : uint8_t {
     STATE_CHANGED,
     SHOT_COMPLETED,
-    FAULT_SET
+    FAULT_SET,
+    PROFILE_ACTIVATED
 };
 
 struct BrewEvent {
@@ -134,6 +143,13 @@ public:
     bool clearManualPower();
     bool loadProfile(const char* id);
     void clearFaults();
+    bool requestArm();           // serialized power-stage / button re-arm on Core 1
+
+    // Serialized OTA maintenance ownership handshake with Core 1:
+    // acquireOtaMaintenance() blocks briefly until Core 1 verifies IDLE/no-AC/no-cal/no-button
+    // and disarms PSM + button itself; releaseOtaMaintenance() restores hardware on Core 1.
+    bool acquireOtaMaintenance(uint32_t timeoutMs = 500);
+    void releaseOtaMaintenance(bool rearmHardware = true);
 
     // ---- JSON command dispatcher (thread-safe, queues commands) --------------------------------
     bool handleJsonCommand(const char* json, String& response);
@@ -155,23 +171,26 @@ public:
     // ---- observation ----------------------------------------------------------------------------
     BrewState state() const      { return _state.load(std::memory_order_relaxed); }
     PumpOwner pumpOwner() const;
-    uint32_t  faults() const     { return _faults; }
+    uint32_t  faults() const     { return _faults.load(std::memory_order_acquire); }
     void      setFault(uint32_t bit, const char* why);
+    void      notifyOtaEnded();  // lets Core 1 re-evaluate gate release after OTA recovery
     uint32_t  shotCount() const  { return _shotCount; }
     uint32_t  startMs() const    { return _shotStartMs; }
     uint32_t  stopMs() const     { return _shotStopMs; }
     float     peakBar() const    { return _peakBar; }
     bool      overrideActive() const { return _overrideActive; }
     float     overrideBar() const    { return _overrideBar; }
-    bool      simWeightOverride() const { return _simWeightOverride; }
-    void      setSimWeight(float g)     { _simWeightOverride = true; _simWeightG = g; }
-    void      clearSimWeight()          { _simWeightOverride = false; _simWeightG = 0.0f; }
+    bool      simWeightOverride() const { return _simWeightOverride.load(std::memory_order_acquire); }
+    bool      setSimWeight(float g);
+    void      clearSimWeight();
+    bool      setSimPressure(float bar);
+    void      clearSimPressure();
     bool      simulationMode() const    { return _simMode.load(std::memory_order_acquire); }
     void      setSimulationMode(bool enable);
 
     // Interlock queries
-    bool sensorOpen() const    { return (_faults & FAULT_SENSOR_OPEN) != 0; }
-    bool overPressure() const  { return (_faults & FAULT_OVER_PRESSURE) != 0; }
+    bool sensorOpen() const    { return (_faults.load(std::memory_order_acquire) & FAULT_SENSOR_OPEN) != 0; }
+    bool overPressure() const  { return (_faults.load(std::memory_order_acquire) & FAULT_OVER_PRESSURE) != 0; }
 
     // True while the machine is driving the pump with no pressure transducer detected. A notice,
     // not a fault - the ESP32 does not cut the machine's own pump in this state.
@@ -194,6 +213,8 @@ public:
 
 private:
     void enterState(BrewState s, const char* why);
+    void enterStopNow(uint32_t now, const char* reason,
+                      uint32_t faultBit = FAULT_NONE, const char* faultWhy = nullptr);  // direct Core 1 stop, never uses _cmdQueue
     void processCommands(uint32_t now);   // `now` = the calling tick's clock, never re-read
 
     // ---- post-shot weight settling ---------------------------------------------------------------
@@ -202,7 +223,7 @@ private:
     // window in which the controller keeps watching the scale, and report it on the wire so every
     // client shows the real yield in the cup rather than the cutoff value.
     void openWeightSettle(uint32_t now);
-    void serviceWeightSettle(uint32_t now, float weightG);
+    void serviceWeightSettle(uint32_t now, const ScaleSnapshot& snap);
     void closeWeightSettle(const char* why);
 
     // Reports a finished shot. This is held back until the post-shot weight tail has run out, so
@@ -231,9 +252,18 @@ private:
     // clears the fault. Never used for "no transducer fitted" - see engagePassthroughHold().
     void engagePassthroughHold(uint32_t faultBit, const char* why);
 
+    // Centralized authorization for releasing latched safety holds (failed-stop / passthrough).
+    bool canReleaseSafetyHolds(uint32_t now) const;
+    // Emits EventType::PROFILE_ACTIVATED so Core 0 persists /profiles/index.json after Core 1 confirms load.
+    void emitProfileActivated(const char* id);
+
     // Written by Core 1 control task, observed atomically by other tasks
     std::atomic<BrewState> _state{BrewState::IDLE};
-    uint32_t               _faults = FAULT_NONE;
+    std::atomic<uint32_t>  _faults{FAULT_NONE};
+    std::atomic<uint8_t>   _otaMaintReq{0};        // 0=idle, 1=requested, 2=granted, 3=denied, 4=processing
+    std::atomic<bool>      _otaReleasePending{false};
+    std::atomic<bool>      _otaReleaseRearm{false};
+    bool                   _otaMaintOwned = false;  // Core 1 exclusive flag while OTA owns hardware
 
     uint32_t _bootMs      = 0;
     uint32_t _shotStartMs = 0;
@@ -256,11 +286,31 @@ private:
     // soft-start & stop tracking
     uint32_t _startRequestMs = 0;
     uint32_t _stopRequestMs  = 0;
+    bool     _stopRequestValid = false;   // explicit validity flag (avoids timestamp-0 sentinel)
+    uint32_t _faultEnteredMs = 0;
     bool     _stopPulseRetried = false;
-    uint32_t _acLostSinceMs = 0;     // start of the current mains gap while the pump runs (0 = none)
+    bool     _failedStopHold   = false;   // stop failed while AC stayed present; hold gate until AC releases
+    bool     _acLostSinceValid = false;   // true only once observed AC absence started (avoids timestamp-0 underflow)
+    uint32_t _acLostSinceMs = 0;          // start of the current observed mains gap
+    bool     _sensorFaultFromComm = false; // distinguishes ADS1115 I2C dropout from electrical open-wire
     // Why the shot was stopped. Captured when the controller enters STOPPING so the final summary
     // can report the reason together with the dose and the duration.
     char     _stopReason[40] = {0};
+
+    // Priority fallback latch for external requestStop() calls if _cmdQueue is full.
+    std::atomic<bool> _extStopPending{false};
+    portMUX_TYPE      _extStopMux = portMUX_INITIALIZER_UNLOCKED;
+    char              _extStopReason[40] = {0};
+
+    // Single authoritative pending-selection latch for PROFILE_ACTIVATED persistence: coalesces
+    // rapid activations in monotonic Core 1 order so an older profile can never overwrite a newer one.
+    std::atomic<bool> _profilePersistPending{false};
+    char              _profilePersistId[40] = {0};
+
+    // Coherent scale snapshot captured in step 3b of the current Core 1 tick, shared with
+    // post-shot settling so openWeightSettle() / serviceWeightSettle() never re-read live scale state.
+    ScaleSnapshot     _tickScaleSnap{};
+    bool              _tickScaleSnapValid = false;
 
     // ---- pre-brew gate --------------------------------------------------------------------------
     bool     _prepActive        = false;  // the gate is running
@@ -304,6 +354,7 @@ private:
     // Set when the predictive weight cutoff ended the shot; the drip that follows is measured
     // against the cutoff point once the settling window has closed.
     bool               _stoppedByWeightCutoff = false;
+    bool               _shotHadScale          = false;
     // How the settling window ended. Only SETTLED and LIFTED give a trustworthy final yield.
     WeightSettleResult _settleOutcome = WeightSettleResult::OPEN;
 
@@ -319,6 +370,7 @@ private:
     // SB_PBLANK_MAX_MS, whichever comes first. Safety checks and the history keep the raw value.
     bool     _pBlankActive  = false;
     uint32_t _pBlankStartMs = 0;   // 0 until the shot reaches BREWING
+    float    _pBlankMinBar  = 100.0f;
     // Pump model calibration against the scale (src/control/flow_calibration.h).
     FlowCalibration _flowCal;
     // A shot that has ended but whose ledger entry is still waiting for the tail to run out. The
@@ -374,10 +426,14 @@ private:
     float _overrideBar    = 0.0f;
     float _filteredFlowVirt = 0.0f;
 
-    // simulator injection
-    bool  _simWeightOverride = false;
+    // simulator injection (Core 1 sole writer via CmdType::SET_SIM_WEIGHT / SET_SIM_PRESSURE)
+    static constexpr uint32_t SIM_INACTIVITY_TIMEOUT_MS = 300000UL;  // 5 min idle auto-exit
+    std::atomic<bool> _simWeightOverride{false};
     float _simWeightG        = 0.0f;
+    bool  _simPressOverride  = false;
+    float _simPressBar       = 0.0f;
     std::atomic<bool> _simMode{false};
+    uint32_t _simLastActivityMs = 0;
     float _simP              = 0.0f;
     float _simF              = 0.0f;
     float _simW              = 0.0f;
@@ -391,7 +447,7 @@ private:
 
     // Seqlock double-buffer for telemetry
     mutable std::atomic<uint32_t> _telemetrySeq{0};
-    uint16_t _frameSeq{0};   // sequence counter of the binary telemetry frames
+    std::atomic<uint32_t> _frameSeq{0};   // 32-bit lock-free counter (truncated to uint16_t on wire)
     Telemetry _telemetryBuf[2]{};
 };
 

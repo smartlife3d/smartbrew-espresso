@@ -25,9 +25,17 @@
 #include <FS.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_timer.h>
 #include <ESPmDNS.h>
+#include <memory>
+#include <new>
 
 namespace {
+
+static char s_otaSlot[16] = {0};
+static char s_appSha256[17] = {0};
 
 static const char* const captiveProbePaths[] = {
     "/generate_204",
@@ -62,7 +70,6 @@ static String originAuthority(const String& origin) {
 }
 
 static bool isLocalOrAppOrigin(const String& origin) {
-    if (origin.equalsIgnoreCase("file://") || origin.startsWith("file://")) return true;
     if (!origin.startsWith("https://") && !origin.startsWith("http://")) return false;
     return originAuthority(origin).equalsIgnoreCase("appassets.androidplatform.net");
 }
@@ -88,7 +95,8 @@ static int wifiPsMode() {
 static bool sameOriginRequest(AsyncWebServerRequest* r) {
     if (!r || !r->hasHeader("Origin")) return true;   // native client, curl, same-origin fetch
     const String origin = r->header("Origin");
-    if (origin.length() == 0 || origin.equalsIgnoreCase("null") || isLocalOrAppOrigin(origin)) return true;
+    if (origin.length() == 0 || origin.equalsIgnoreCase("null")) return false;
+    if (isLocalOrAppOrigin(origin)) return true;
     const String oHost = normalizeHost(originAuthority(origin));
     if (oHost.length() == 0) return false;
     const String host = normalizeHost(r->header("Host"));
@@ -160,7 +168,7 @@ static void accumulateBodyChunk(AsyncWebServerRequest* r, const uint8_t* data, s
 static void addCorsHeaders(AsyncWebServerRequest* req, AsyncWebServerResponse* resp) {
     if (req->hasHeader("Origin")) {
         const String origin = req->header("Origin");
-        if (origin.equalsIgnoreCase("null") || isLocalOrAppOrigin(origin)) {
+        if (isLocalOrAppOrigin(origin)) {
             resp->addHeader("Access-Control-Allow-Origin", origin);
             resp->addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
             resp->addHeader("Access-Control-Allow-Headers", "*");
@@ -235,7 +243,7 @@ static String statusJson() {
     const char* hname = c.mcuHostname[0] ? c.mcuHostname : "smartbrew";
 
     snprintf(b, sizeof(b),
-        "{\"fw\":\"%s\",\"build\":\"%s\",\"hostname\":\"%s\",\"mcu_name\":\"%s\",\"chip\":\"%s\",\"cores\":%d,"
+        "{\"fw\":\"%s\",\"build\":\"%s\",\"hostname\":\"%s\",\"mcu_name\":\"%s\",\"chip\":\"%s\",\"cores\":%d,\"flash_mb\":%u,\"littlefs_kb\":%u,\"ota_slot\":\"%s\",\"app_sha256\":\"%s\",\"uptime_ms\":%llu,"
         "\"epochMs\":%llu,"
         "\"heap_free\":%u,\"heap_min\":%u,\"psram_free\":%u,"
         "\"state\":\"%s\",\"mode\":\"%s\",\"pump_owner\":\"%s\",\"faults\":%lu,\"log_drops\":%u,"
@@ -256,6 +264,10 @@ static String statusJson() {
         "\"sim\":%s,\"override\":%s,\"manual\":%s,\"weight_sim\":%s,\"bench\":%s,"
         "\"flush_rem_ms\":%u,\"sensor_open_warn\":%s}",
         SB_FW_VERSION, SB_BUILD_REV, hname, hname, ESP.getChipModel(), ESP.getChipCores(),
+        (unsigned)(ESP.getFlashChipSize() >> 20),
+        (unsigned)(LittleFS.totalBytes() / 1024),
+        s_otaSlot, s_appSha256,
+        (unsigned long long)(esp_timer_get_time() / 1000ULL),
         (unsigned long long)g_history.wallTimeNow(),
         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
         (unsigned)ESP.getFreePsram(),
@@ -416,6 +428,21 @@ void WebApi::onWsEvent(AsyncWebSocket* srv, AsyncWebSocketClient* client,
 void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     _http = http;
 
+    // Cache running OTA slot and truncated appended image SHA-256 once at boot so /api/v1/status
+    // never hashes flash per request.
+    if (const esp_partition_t* running = esp_ota_get_running_partition()) {
+        strlcpy(s_otaSlot, running->label, sizeof(s_otaSlot));
+        uint8_t sha[32] = {0};
+        if (esp_partition_get_sha256(running, sha) == ESP_OK) {
+            static const char kHex[] = "0123456789abcdef";
+            for (int i = 0; i < 8; ++i) {
+                s_appSha256[i * 2]     = kHex[(sha[i] >> 4) & 0xF];
+                s_appSha256[i * 2 + 1] = kHex[sha[i] & 0xF];
+            }
+            s_appSha256[16] = '\0';
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // Embedded gzipped single-page application (zero LittleFS dependency for web UI)
     // ------------------------------------------------------------------------------------------
@@ -504,10 +531,23 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
 
     http->on("/api/v1/config", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot modify config while OTA update is in progress\"}", 409);
+            return;
+        }
         if (g_brew.state() != BrewState::IDLE) {
             sendJson(r, "{\"ok\":false,\"err\":\"cannot modify config while machine is not idle\"}", 409);
             return;
         }
+        // Serialize live configuration mutations against zero-pressure calibration so Core 1's
+        // calibration commit and Core 0's config update can never race.
+        if (!g_pressure.tryLockForConfigUpdate()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot modify config while zero calibration is in progress\"}", 409);
+            return;
+        }
+        struct CalCfgLockGuard {
+            ~CalCfgLockGuard() { g_pressure.unlockAfterConfigUpdate(); }
+        } calCfgGuard;
         if (!r->hasArg("json")) { sendJson(r, "{\"ok\":false,\"err\":\"no json body\"}", 400); return; }
 
         DynamicJsonDocument doc(1024);
@@ -517,41 +557,103 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         }
         SystemConfig& c = g_config.cfg();
 
+        // Stage and validate all pressure-related fields before mutating any live config.
+        PressureConfigUpdate pUpd{};
+        pUpd.sensorZeroMv = doc.containsKey("sensorZeroMv") ? doc["sensorZeroMv"].as<float>() : c.sensorZeroMv;
+        pUpd.sensorFsMv   = doc.containsKey("sensorFsMv")   ? doc["sensorFsMv"].as<float>()   : c.sensorFsMv;
+        pUpd.sensorRange  = c.sensorRange;
+        if (doc["sensor_mpa"] == "1.2")             pUpd.sensorRange = SENSOR_1_2MPA;
+        if (doc["sensor_mpa"] == "1.6")             pUpd.sensorRange = SENSOR_1_6MPA;
+        if (pUpd.sensorRange >= SENSOR_RANGE_COUNT) pUpd.sensorRange = SENSOR_1_2MPA;
+
+        const float maxSafety = SB_PRESSURE_SAFETY[pUpd.sensorRange];
+        pUpd.maxSafetyPressureBar = c.maxSafetyPressureBar;
+        if (doc.containsKey("maxSafetyPressureBar")) {
+            const float v = doc["maxSafetyPressureBar"].as<float>();
+            if (!isfinite(v)) {
+                sendJson(r, "{\"ok\":false,\"err\":\"invalid maxSafetyPressureBar\"}", 400);
+                return;
+            }
+            pUpd.maxSafetyPressureBar = (v <= 0.05f) ? maxSafety : constrain(v, 1.0f, maxSafety);
+        } else if (!isfinite(pUpd.maxSafetyPressureBar) || pUpd.maxSafetyPressureBar <= 0.05f ||
+                   pUpd.maxSafetyPressureBar > maxSafety) {
+            pUpd.maxSafetyPressureBar = maxSafety;
+        }
+
+        pUpd.emaAlpha = c.emaAlpha;
+        if (doc.containsKey("emaAlpha")) {
+            const float v = doc["emaAlpha"].as<float>();
+            if (isfinite(v)) pUpd.emaAlpha = constrain(v, 0.01f, 1.0f);
+        }
+
+        const float maxOpenWireMv = (pUpd.sensorZeroMv > 70.0f) ? (pUpd.sensorZeroMv - 20.0f) : 50.0f;
+        pUpd.minSensorMv = c.minSensorMv;
+        if (doc.containsKey("minSensorMv")) {
+            const float v = doc["minSensorMv"].as<float>();
+            if (isfinite(v)) pUpd.minSensorMv = constrain(v, 50.0f, maxOpenWireMv);
+        } else if (!isfinite(pUpd.minSensorMv) || pUpd.minSensorMv > maxOpenWireMv) {
+            pUpd.minSensorMv = maxOpenWireMv;
+        }
+
+        if (!sbSensorCalValid(pUpd.sensorZeroMv, pUpd.sensorFsMv, pUpd.sensorRange, pUpd.maxSafetyPressureBar)) {
+            sendJson(r, "{\"ok\":false,\"err\":\"invalid pressure calibration (zero 250-420 mV, fs 2700-3050 mV, span 2350-2800 mV, max 0.5 bar under-read across 1% divider)\"}", 400);
+            return;
+        }
+
+        const bool hasPressureFields = doc.containsKey("sensorZeroMv") || doc.containsKey("sensorFsMv") ||
+                                       doc.containsKey("sensor_mpa") || doc.containsKey("maxSafetyPressureBar") ||
+                                       doc.containsKey("minSensorMv") || doc.containsKey("emaAlpha");
+        if (hasPressureFields) {
+            // Commit staged pressure configuration atomically on Core 1 while IDLE/clear so
+            // live calibration fields can never mutate mid-admission or mid-brew.
+            if (!g_pressure.applyPressureConfigSync(pUpd, 300)) {
+                sendJson(r, "{\"ok\":false,\"err\":\"pressure config rejected (machine busy, calibrating, simulating, pumping, or updating)\"}", 409);
+                return;
+            }
+        }
+
         if (doc.containsKey("pump")) {
             const PumpPreset& p = pumpPresetFromKey(doc["pump"] | "");
-            c.pumpModel = p.id;
+            c.pumpModel = (p.id < PUMP_MODEL_COUNT) ? p.id : (uint8_t)PUMP_ULKA_EX5;
         }
-        if (doc["sensor_mpa"] == "1.2")      c.sensorRange = SENSOR_1_2MPA;
-        if (doc["sensor_mpa"] == "1.6")      c.sensorRange = SENSOR_1_6MPA;
-        if (doc.containsKey("mains_mode"))   c.mainsMode = (uint8_t)constrain(doc["mains_mode"] | 0, 0, 2);
+        if (doc.containsKey("mains_mode"))   c.mainsMode = (uint8_t)constrain(doc["mains_mode"] | 0, 0, (int)MAINS_MODE_COUNT - 1);
         if (doc.containsKey("force_ads"))    c.useAds1115 = (uint8_t)constrain(doc["force_ads"] | 0, 0, 2);
-        if (doc.containsKey("sensorZeroMv")) c.sensorZeroMv = doc["sensorZeroMv"].as<float>();
-        if (doc.containsKey("sensorFsMv"))   c.sensorFsMv   = doc["sensorFsMv"].as<float>();
-        if (doc.containsKey("emaAlpha"))     c.emaAlpha     = constrain(doc["emaAlpha"].as<float>(), 0.01f, 1.0f);
-        if (doc.containsKey("maxSafetyPressureBar"))
-            c.maxSafetyPressureBar = constrain(doc["maxSafetyPressureBar"].as<float>(), 0.0f, 25.0f);
-        if (doc.containsKey("minSensorMv"))  c.minSensorMv  = constrain(doc["minSensorMv"].as<float>(), 50.0f, 1000.0f);
-        if (doc.containsKey("kp")) c.kp = constrain(doc["kp"].as<float>(), 0.0f, 50.0f);
-        if (doc.containsKey("ki")) c.ki = constrain(doc["ki"].as<float>(), 0.0f, 50.0f);
-        if (doc.containsKey("kd")) c.kd = constrain(doc["kd"].as<float>(), 0.0f, 50.0f);
-        if (doc.containsKey("headspaceBar"))
-            c.headspaceAntiWindupBar = (uint8_t)constrain((int)(doc["headspaceBar"].as<float>() * 10.0f + 0.5f), 0, 99);
+        if (doc.containsKey("kp")) {
+            const float v = doc["kp"].as<float>();
+            if (isfinite(v)) c.kp = constrain(v, 0.0f, 50.0f);
+        }
+        if (doc.containsKey("ki")) {
+            const float v = doc["ki"].as<float>();
+            if (isfinite(v)) c.ki = constrain(v, 0.0f, 50.0f);
+        }
+        if (doc.containsKey("kd")) {
+            const float v = doc["kd"].as<float>();
+            if (isfinite(v)) c.kd = constrain(v, 0.0f, 50.0f);
+        }
+        if (doc.containsKey("headspaceBar")) {
+            const float v = doc["headspaceBar"].as<float>();
+            if (isfinite(v)) c.headspaceAntiWindupBar = (uint8_t)constrain((int)(v * 10.0f + 0.5f), 0, 99);
+        }
         if (doc.containsKey("buttonPulseMs"))
             c.buttonPulseMs = (uint16_t)constrain(doc["buttonPulseMs"].as<int>(), 20, 2000);
-        if (doc.containsKey("scaleLagSec"))
-            c.scaleLagSec = constrain(doc["scaleLagSec"].as<float>(), 0.0f, 3.0f);
+        if (doc.containsKey("scaleLagSec")) {
+            const float v = doc["scaleLagSec"].as<float>();
+            if (isfinite(v)) c.scaleLagSec = constrain(v, 0.0f, 3.0f);
+        }
         if (doc.containsKey("scaleLockoutSec"))
             c.scaleLockoutSec = (uint8_t)constrain(doc["scaleLockoutSec"].as<int>(), 0, 30);
         if (doc.containsKey("preInfusionProtectSec"))
             c.preInfusionProtectSec = (uint16_t)constrain(doc["preInfusionProtectSec"].as<int>(), 0, 30);
         if (doc.containsKey("topologyTimeoutSec"))
             c.topologyTimeoutSec = (uint16_t)constrain(doc["topologyTimeoutSec"].as<int>(), 10, 3600);
-        if (doc.containsKey("complianceMlPerBar"))
-            c.complianceMlPerBar = constrain(doc["complianceMlPerBar"].as<float>(), 0.0f, 10.0f);
+        if (doc.containsKey("complianceMlPerBar")) {
+            const float v = doc["complianceMlPerBar"].as<float>();
+            if (isfinite(v)) c.complianceMlPerBar = constrain(v, 0.0f, 10.0f);
+        }
         if (doc.containsKey("pumpPqExponent")) {
             // 0 = use the pump preset's exponent; otherwise a believable curve shape.
             const float e = doc["pumpPqExponent"].as<float>();
-            c.pumpPqExponent = (e <= 0.0f) ? 0.0f : constrain(e, 0.5f, 4.0f);
+            if (isfinite(e)) c.pumpPqExponent = (e <= 0.0f) ? 0.0f : constrain(e, 0.5f, 4.0f);
         }
         if (doc.containsKey("scaleSlopeWindowMs"))
             c.scaleSlopeWindowMs = (uint16_t)constrain(doc["scaleSlopeWindowMs"].as<int>(),
@@ -559,8 +661,10 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                                                        (int)SB_SLOPE_WINDOW_MAX_MS);
         if (doc.containsKey("scaleLagAutoLearn"))
             c.scaleLagAutoLearn = doc["scaleLagAutoLearn"].as<bool>() ? 1 : 0;
-        if (doc.containsKey("pumpFlowScale"))
-            c.pumpFlowScale = flowScaleClamp(doc["pumpFlowScale"].as<float>());
+        if (doc.containsKey("pumpFlowScale")) {
+            const float v = doc["pumpFlowScale"].as<float>();
+            if (isfinite(v)) c.pumpFlowScale = flowScaleClamp(v);
+        }
         if (doc.containsKey("pumpFlowAutoCal"))
             c.pumpFlowAutoCal = doc["pumpFlowAutoCal"].as<bool>() ? 1 : 0;
         if (doc.containsKey("pressureCtrlMode"))
@@ -757,7 +861,12 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 return;
             }
 
-            Profile p{};
+            std::unique_ptr<Profile> pPtr(new (std::nothrow) Profile{});
+            if (!pPtr) {
+                sendJson(r, "{\"ok\":false,\"err\":\"out of memory\"}", 500);
+                return;
+            }
+            Profile& p = *pPtr;
             char err[64];
             if (!g_profile.parseJson(body.c_str(), p, err, sizeof(err))) {
                 sendJson(r, String("{\"ok\":false,\"err\":\"") + err + "\"}", 400);
@@ -808,19 +917,9 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 }
             }
 
-            File idx = LittleFS.open("/profiles/index.tmp", "w");
-            if (idx) {
-                idx.printf("{\"active\":\"%s\"}", p.id);
-                idx.close();
-                if (!LittleFS.rename("/profiles/index.tmp", "/profiles/index.json")) {
-                    LittleFS.remove("/profiles/index.json");
-                    LittleFS.rename("/profiles/index.tmp", "/profiles/index.json");
-                }
-            }
-
             // The loaded profile belongs to the control task - it owns the phase table. Queue the
-            // load instead of writing it here; the control task applies it when the machine is
-            // idle. See the note in the /profiles/active route.
+            // load instead of writing /profiles/index.json prematurely; Core 0 persists the index
+            // non-destructively upon EventType::PROFILE_ACTIVATED once Core 1 confirms activation.
             g_brew.loadProfile(p.id);
 
             sendJson(r, String("{\"ok\":true,\"id\":\"") + p.id + "\"}");
@@ -850,20 +949,42 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
             return;
         }
 
-        // The loaded profile - and with it the phase table - belongs to the control task, which
-        // reads the phase table every 10 ms. Swapping it from the web task could rewrite it
-        // underneath a running shot, so the web route only queues the request; the control task
-        // applies it immediately when the machine is idle, or when it next goes idle.
-        const bool busy = (g_brew.state() != BrewState::IDLE);
-        File idx = LittleFS.open("/profiles/index.tmp", "w");
-        if (idx) {
-            idx.printf("{\"active\":\"%s\"}", id.c_str());
-            idx.close();
-            if (!LittleFS.rename("/profiles/index.tmp", "/profiles/index.json")) {
-                LittleFS.remove("/profiles/index.json");
-                LittleFS.rename("/profiles/index.tmp", "/profiles/index.json");
+        // Validate that the requested profile exists and parses cleanly before queueing activation.
+        // /profiles/index.json is persisted by Core 0 only after Core 1 confirms activation.
+        String pPath = "/profiles/" + id + ".json";
+        String pBody;
+        if (LittleFS.exists(pPath)) {
+            File pf = LittleFS.open(pPath, "r");
+            if (pf) {
+                const size_t fsize = pf.size();
+                if (fsize == 0 || fsize > 16384) {
+                    pf.close();
+                    sendJson(r, "{\"ok\":false,\"err\":\"profile file invalid size\"}", fsize > 16384 ? 413 : 400);
+                    return;
+                }
+                pBody = pf.readString();
+                pf.close();
             }
+        } else {
+            const char* preset = ProfileEngine::getPresetJson(id.c_str());
+            if (preset) pBody = preset;
         }
+        if (!pBody.length()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"profile not found\"}", 404);
+            return;
+        }
+        std::unique_ptr<Profile> checkP(new (std::nothrow) Profile{});
+        if (!checkP) {
+            sendJson(r, "{\"ok\":false,\"err\":\"out of memory\"}", 500);
+            return;
+        }
+        char perr[64] = {0};
+        if (!g_profile.parseJson(pBody.c_str(), *checkP, perr, sizeof(perr))) {
+            sendJson(r, String("{\"ok\":false,\"err\":\"") + (perr[0] ? perr : "invalid profile") + "\"}", 400);
+            return;
+        }
+
+        const bool busy = (g_brew.state() != BrewState::IDLE);
         if (!g_brew.loadProfile(id.c_str())) {
             sendJson(r, "{\"ok\":false,\"err\":\"command queue full\"}", 503);
             return;
@@ -921,8 +1042,9 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     // ---- calibration ---------------------------------------------------------------------------
     http->on("/api/v1/calibrate/zero", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
-        if (g_brew.state() != BrewState::IDLE) {
-            sendJson(r, "{\"ok\":false,\"err\":\"cannot calibrate while machine is active\"}", 409);
+        if (g_brew.state() != BrewState::IDLE || g_brew.simulationMode() ||
+            g_psm.acPowerPresent() || g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot calibrate while machine is active, simulating, pumping, or updating\"}", 409);
             return;
         }
         if (g_pressure.isCalibrating()) {
@@ -964,25 +1086,27 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         }
     });
     http->on("/api/v1/scale/discovered", HTTP_GET, [](AsyncWebServerRequest* r) {
-        char buf[1024];
-        int offset = snprintf(buf, sizeof(buf),
-            "{\"scanning\":%s,\"discovering\":%s,\"connected\":%s,\"device_name\":\"%s\","
-            "\"device_mac\":\"%s\",\"target_mac\":\"%s\",\"battery\":%d,\"scales\":[",
-            g_scale.scanning() ? "true" : "false",
-            g_scale.isDiscovering() ? "true" : "false",
-            g_scale.connected() ? "true" : "false",
-            g_scale.deviceName(),
-            g_scale.mac(),
-            g_config.cfg().scaleMac,
-            g_scale.battery());
-        for (uint8_t i = 0; i < g_scale.discoveredCount(); ++i) {
-            const DiscoveredScale& ds = g_scale.discoveredScales()[i];
-            offset += snprintf(buf + offset, sizeof(buf) - offset,
-                "%s{\"mac\":\"%s\",\"name\":\"%s\",\"link\":\"%s\",\"rssi\":%d}",
-                i > 0 ? "," : "", ds.mac, ds.name, ds.link, ds.rssi);
+        DiscoveredScale scales[8];
+        const uint8_t count = g_scale.copyDiscoveredScales(scales, 8);
+        DynamicJsonDocument doc(2048);
+        doc["scanning"]    = g_scale.scanning();
+        doc["discovering"] = g_scale.isDiscovering();
+        doc["connected"]   = g_scale.connected();
+        doc["device_name"] = g_scale.deviceName();
+        doc["device_mac"]  = g_scale.mac();
+        doc["target_mac"]  = g_config.cfg().scaleMac;
+        doc["battery"]     = g_scale.battery();
+        JsonArray arr = doc.createNestedArray("scales");
+        for (uint8_t i = 0; i < count; ++i) {
+            JsonObject o = arr.createNestedObject();
+            o["mac"]  = scales[i].mac;
+            o["name"] = scales[i].name;
+            o["link"] = scales[i].link;
+            o["rssi"] = scales[i].rssi;
         }
-        snprintf(buf + offset, sizeof(buf) - offset, "]}");
-        sendJson(r, String(buf));
+        String out;
+        serializeJson(doc, out);
+        sendJson(r, out);
     });
     http->on("/api/v1/scale/disconnect", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
@@ -1066,7 +1190,8 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 return;
             }
 
-            const char* profId = doc["profileId"] | "custom";
+            const String cleanProfId = sanitizeProfileId(doc["profileId"] | "custom");
+            const char* profId = cleanProfId.length() ? cleanProfId.c_str() : "custom";
             const char* profName = doc["profileName"] | "Custom Shot";
             float peak = doc["peakBar"] | 0.0f;
             float dose = doc["doseG"] | (doc["dose_g"] | 0.0f);
@@ -1109,21 +1234,37 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         if (originRejected(r)) return;
         const String url = r->hasArg("url") ? r->arg("url") : String(g_config.cfg().otaGitHubUrl);
         if (!url.length()) { sendJson(r, "{\"ok\":false,\"err\":\"no url\"}", 400); return; }
-        if (g_ota.result() == OtaResult::RUNNING) {
+        if (strncasecmp(url.c_str(), "https://", 8) != 0) {
+            sendJson(r, "{\"ok\":false,\"err\":\"only https:// OTA URLs are permitted\"}", 400);
+            return;
+        }
+        if (url.length() >= 192) {
+            sendJson(r, "{\"ok\":false,\"err\":\"url too long\"}", 400);
+            return;
+        }
+        if (g_ota.isBusy()) {
             sendJson(r, "{\"ok\":false,\"err\":\"OTA already in progress\"}", 409);
             return;
         }
+        if (g_brew.state() != BrewState::IDLE || g_psm.acPowerPresent()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot start OTA while machine is busy or pumping\"}", 409);
+            return;
+        }
         struct OtaParam {
-            char url[128];
+            char url[192];
         };
         auto* p = new OtaParam();
         strlcpy(p->url, url.c_str(), sizeof(p->url));
-        xTaskCreatePinnedToCore([](void* arg) {
-            auto* param = static_cast<OtaParam*>(arg);
-            g_ota.updateFromUrl(param->url);
-            delete param;
-            vTaskDelete(nullptr);
-        }, "ota_pull", 16384, p, 1, nullptr, 0);
+        if (xTaskCreatePinnedToCore([](void* arg) {
+                auto* param = static_cast<OtaParam*>(arg);
+                g_ota.updateFromUrl(param->url);
+                delete param;
+                vTaskDelete(nullptr);
+            }, "ota_pull", 16384, p, 1, nullptr, 0) != pdPASS) {
+            delete p;
+            sendJson(r, "{\"ok\":false,\"err\":\"no memory\"}", 500);
+            return;
+        }
 
         sendJson(r, "{\"ok\":true,\"status\":\"started\"}");
     });
@@ -1169,6 +1310,10 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 sendJson(r, "{\"ok\":false,\"err\":\"channel must be production or beta\"}", 400);
                 return;
             }
+            if (install && (g_brew.state() != BrewState::IDLE || g_psm.acPowerPresent())) {
+                sendJson(r, "{\"ok\":false,\"err\":\"cannot install OTA while machine is busy or pumping\"}", 409);
+                return;
+            }
             if (!g_ota.tryBeginReleaseJob()) {
                 sendJson(r, "{\"ok\":false,\"err\":\"OTA busy\"}", 409);
                 return;
@@ -1194,18 +1339,19 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     http->on("/api/v1/ota/upload", HTTP_POST,
         [](AsyncWebServerRequest* req) {
             if (originRejected(req)) return;
-            bool ok = (g_ota.result() == OtaResult::OK);
+            // Complete the upload atomically: rejects unowned requests with 409 without touching
+            // hardware, and runs idempotent recovery BEFORE releasing ownership on failure.
+            bool ok = false;
+            if (!g_ota.finishUpload(req, ok)) {
+                sendJson(req, "{\"ok\":false,\"err\":\"OTA busy or machine not idle\"}", 409);
+                return;
+            }
             AsyncWebServerResponse* resp = req->beginResponse(ok ? 200 : 500, "text/plain",
                 ok ? "OK" : g_ota.lastError());
             resp->addHeader("Connection", "close");
             req->send(resp);
             if (ok) {
-                xTaskCreate([](void*) {
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    ESP.restart();
-                }, "reboot", 2048, nullptr, 1, nullptr);
-            } else {
-                OtaService::rearmAfterFailure();
+                g_ota.scheduleReboot(500);
             }
         },
         [](AsyncWebServerRequest* req, const String& filename, size_t index, uint8_t* data, size_t len, bool final) {
@@ -1216,7 +1362,7 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 }
                 return;
             }
-            g_ota.onUploadChunk(data, len, index, req->contentLength(), final);
+            g_ota.onUploadChunk(req, data, len, index, req->contentLength(), final);
         }
     );
 
@@ -1275,8 +1421,21 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         else if (r->hasParam("on")) on = r->getParam("on")->value();
         else if (r->hasParam("on", true)) on = r->getParam("on", true)->value();
         const bool enable = (on == "1" || on == "true" || on == "on");
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA update in progress\"}", 409);
+            return;
+        }
+        if (g_brew.state() != BrewState::IDLE) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot toggle sim while machine is active\"}", 409);
+            return;
+        }
+        if (enable && (g_brew.faults() != FAULT_NONE || g_psm.acPowerPresent() ||
+                       g_pressure.isCalibrating())) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot enable sim while faulted, calibrating, or pumping\"}", 409);
+            return;
+        }
         g_brew.setSimulationMode(enable);
-        sendJson(r, String("{\"ok\":true,\"simulator\":") + (g_brew.simulationMode() ? "true" : "false") + "}");
+        sendJson(r, String("{\"ok\":true,\"simulator\":") + (enable ? "true" : "false") + "}");
     });
 #if defined(SB_BENCH) && (SB_BENCH != 0)
     http->on("/api/v1/cmd/MANUAL_POWER", HTTP_POST, [](AsyncWebServerRequest* r) {
@@ -1306,18 +1465,36 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     // ---- bench / diagnostics ---------------------------------------------------------------------
     http->on("/api/v1/bench/sim/bar", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        if (g_ota.isBusy() || !g_brew.simulationMode()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"controller simulation mode must be active\"}", 409);
+            return;
+        }
         const float bar = r->arg("bar").toFloat();
-        g_pressure.setSimBar(bar);
-        sendJson(r, String("{\"ok\":true,\"bar\":") + String(bar, 2) + "}");
+        if (!g_brew.setSimPressure(bar)) {
+            sendJson(r, "{\"ok\":false,\"err\":\"synthetic pressure rejected\"}", 409);
+            return;
+        }
+        sendJson(r, String("{\"ok\":true,\"bar\":") + String(bar < 0.0f ? 0.0f : bar, 2) + "}");
     });
     http->on("/api/v1/bench/sim/weight", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        if (g_ota.isBusy() || !g_brew.simulationMode()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"controller simulation mode must be active\"}", 409);
+            return;
+        }
         const float g = r->arg("g").toFloat();
-        g_brew.setSimWeight(g);
+        if (!g_brew.setSimWeight(g)) {
+            sendJson(r, "{\"ok\":false,\"err\":\"synthetic weight rejected\"}", 409);
+            return;
+        }
         sendJson(r, String("{\"ok\":true,\"g\":") + String(g, 1) + "}");
     });
     http->on("/api/v1/bench/duty", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA update in progress\"}", 409);
+            return;
+        }
         const float pct = r->arg("pct").toFloat();
         g_brew.setManualPower(pct);
         sendJson(r, String("{\"ok\":true,\"duty\":") + String(g_psm.dutyPct(), 1) + "}");
@@ -1327,6 +1504,10 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     // POST-only like every state route; the GET below serves a one-page remote for a phone.
     http->on("/api/v1/bench/btn", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA update in progress\"}", 409);
+            return;
+        }
         if (g_brew.state() != BrewState::IDLE) {
             sendJson(r, "{\"ok\":false,\"err\":\"machine not idle\"}", 409);
             return;
@@ -1373,9 +1554,17 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     // ---- reboot / reset (asynchronous to avoid blocking async_tcp) -------------------------------
     http->on("/api/v1/reboot", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
+        const BrewState st = g_brew.state();
+        if (st == BrewState::PREPARING || st == BrewState::STARTING ||
+            st == BrewState::BREWING   || st == BrewState::FLUSHING ||
+            st == BrewState::STOPPING) {
+            sendJson(r, "{\"ok\":false,\"err\":\"cannot reboot while brew or flush is active\"}", 409);
+            return;
+        }
         sendJson(r, "{\"ok\":true,\"rebooting\":true}");
         xTaskCreate([](void*) {
             vTaskDelay(pdMS_TO_TICKS(400));
+            g_psm.disarm();
             ESP.restart();
         }, "reboot", 2048, nullptr, 1, nullptr);
     });

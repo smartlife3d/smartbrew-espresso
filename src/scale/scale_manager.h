@@ -12,6 +12,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include "scale_interface.h"
 #include "scale_bookoo.h"
 #include "scale_timemore.h"
@@ -39,6 +40,17 @@ enum class ScaleState : uint8_t {
     STALE,          // connected but no data for > 500 ms
 };
 
+struct ScaleSnapshot {
+    ScaleState state        = ScaleState::IDLE;
+    bool       valid        = false;
+    bool       fresh        = false;   // CONNECTED && valid && linkAgeMs <= 500
+    float      grams        = 0.0f;
+    float      flowGs       = 0.0f;
+    int8_t     battery      = -1;
+    uint32_t   lastUpdateMs = 0;
+    int32_t    linkAgeMs    = 0;
+};
+
 class ScaleManager {
 public:
     void begin();
@@ -47,21 +59,22 @@ public:
     // ---- scan / pair ---------------------------------------------------------------------------
     void startScan(uint8_t seconds = 8, bool discoveryOnly = false);
     void stopScan();
-    bool scanning() const { return _state == ScaleState::SCANNING; }
+    bool scanning() const { return state() == ScaleState::SCANNING; }
     bool isDiscovering() const { return _discovering; }
     uint8_t discoveredCount() const { return _discoveredCount; }
     const DiscoveredScale* discoveredScales() const { return _discoveredScales; }
+    // Thread-safe copy of discovered scales under _readingsMux.
+    uint8_t copyDiscoveredScales(DiscoveredScale* out, uint8_t cap) const;
     // "AUTO" picks the strongest advertisement; otherwise the exact MAC.
     void pairTo(const char* macOrAuto);
     void disconnect();
 
     // ---- per-100 Hz tick from the control loop (Core 1, strictly non-blocking) -----------------
-    // Maintains the OLS window, updates flow, and evaluates the predictive cutoff.
-    // Feed the scale service. `brewing` is true while the controller owns the pump, `tailActive`
-    // while the post-shot weight is still settling - the last of the coffee is still arriving, so
-    // the weight flow has to stay live through it.
-    void tick(uint32_t nowMs, float targetG, bool brewing, bool lockoutActive,
-              bool tailActive = false);
+    // Maintains the OLS window, updates flow, evaluates the predictive cutoff, and returns the
+    // single coherent ScaleSnapshot captured under _readingsMux so cutoff, profile triggers,
+    // fault checks, settling and telemetry all operate on the exact same measurement.
+    ScaleSnapshot tick(uint32_t nowMs, float targetG, bool brewing, bool lockoutActive,
+                       bool tailActive = false);
 
     // ---- BLE state machine & GATT servicing (Core 0 "ble" task, may block) ---------------------
     void serviceBle(uint32_t nowMs);
@@ -77,14 +90,23 @@ public:
     void resetRegression();
 
     // ---- observation ---------------------------------------------------------------------------
+    // Single coherent snapshot of connection state, reading validity, weight, flow and age under
+    // _readingsMux so Core 1 cutoff, profile triggers, fault checks and telemetry all agree.
+    ScaleSnapshot snapshot(uint32_t nowMs) const;
     float  grams() const       { return _grams; }
     float  flowGs() const      { return _flowGs; }
     float  slopeGs() const     { return _slopeWin.slope(); }
     // The weight and the slope that tripped the last predictive cutoff.
     float  cutoffWeightG() const { return _cutoffWeightG; }
     float  cutoffSlopeGs() const { return _cutoffSlopeGs; }
-    bool   connected() const   { return _state == ScaleState::CONNECTED; }
-    ScaleState state() const   { return _state; }
+    bool   connected() const   { return state() == ScaleState::CONNECTED; }
+    // True while the BLE link is up even if momentarily stale (>500 ms gap), so post-shot
+    // settling does not treat brief BLE jitter as a full disconnect.
+    bool   linked() const      {
+        const ScaleState s = state();
+        return s == ScaleState::CONNECTED || s == ScaleState::STALE;
+    }
+    ScaleState state() const   { return _state.load(std::memory_order_acquire); }
     const char* stateName() const;
     const char* deviceName() const { return _name; }
     const char* mac() const     { return _mac; }
@@ -103,8 +125,13 @@ public:
     // The software tare offset currently in effect.
     float   tareOffsetG() const { return _tareOffsetG; }
     uint32_t tareCount() const { return _tareCount; }
-    uint32_t lastUpdateMs() const { return _lastUpdateMs; }
-    bool    stale() const       { return (millis() - _lastUpdateMs) > 500; }
+    uint32_t lastUpdateMs() const {
+        portENTER_CRITICAL(&_readingsMux);
+        const uint32_t t = _lastUpdateMs;
+        portEXIT_CRITICAL(&_readingsMux);
+        return t;
+    }
+    bool    stale() const       { return (int32_t)(millis() - lastUpdateMs()) > 500; }
     uint32_t updates() const    { return _updateCount; }
     uint32_t cutoffEvents() const { return _cutoffEvents; }
     bool    cutoffLatched() const  { return _cutoff; }
@@ -134,6 +161,7 @@ private:
     ScaleDriver* driverFor(ScaleLink l);
     bool         matchScale(const char* name, const char* uuidList, ScaleLink& outLink) const;
     void         setState(ScaleState s);
+    bool         transitionToStaleIfOld(uint32_t nowMs);
     bool         connectTo(NimBLEAddress addr, ScaleLink link, const char* name);
     void         teardownClient();
 
@@ -153,14 +181,14 @@ private:
     void         rememberScale(const char* mac, const char* name, ScaleLink link, int8_t rssi);
 
     // --- connection state ------------------------------------------------------------------------
-    ScaleState _state = ScaleState::IDLE;
+    std::atomic<ScaleState> _state{ScaleState::IDLE};
     bool       _bleInit = false;
     char       _name[28] = {0};
     char       _mac[18]  = {0};
     ScaleLink  _link = ScaleLink::NONE;
 
-    NimBLEClient* _client = nullptr;
-    ScaleDriver*  _driver = nullptr;
+    NimBLEClient*             _client = nullptr;
+    std::atomic<ScaleDriver*> _driver{nullptr};
 
     // Driver instances, one per family. Which one is live is given by _link.
     BookooDriver    _bookoo;

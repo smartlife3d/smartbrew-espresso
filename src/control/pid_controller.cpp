@@ -195,12 +195,15 @@ float PidController::update(float measuredBar, float targetBar, uint8_t phaseMax
         const float qPump = virtualFlow(measuredBar, _u);
         const float qPuck = qPump - _complianceMlPerBar * _dMeasFiltered;
         _puckFlowEst += (qPuck - _puckFlowEst) * (dt / 0.8f);   // ~0.8 s low-pass
+        if (!isfinite(_puckFlowEst)) _puckFlowEst = 0.0f;
         const bool steady = measuredBar > 2.0f && target > 2.0f && _puckFlowEst > 0.2f;
         _puckFfWeight += ((steady ? 1.0f : 0.0f) - _puckFfWeight) * (dt / 1.0f);
-        if (_puckFfWeight > 0.01f) {
+        if (_puckFfWeight > 0.01f && measuredBar > 0.2f && target > 0.0f && _puckFlowEst > 0.0f) {
             const float qAtTarget = _puckFlowEst * sqrtf(target / measuredBar);
             const float ffPuck = flowFeedForward(qAtTarget, target);
-            ff = ff + (ffPuck - ff) * _puckFfWeight;
+            if (isfinite(ffPuck)) {
+                ff = ff + (ffPuck - ff) * _puckFfWeight;
+            }
         }
         // Ramp feed-forward: a rising target needs extra water just to raise the pressure in
         // the line, the group and the headspace - compliance x slope - on top of what the puck
@@ -265,6 +268,7 @@ float PidController::update(float measuredBar, float targetBar, uint8_t phaseMax
         }
     }
     const float ceiling = phaseMaxPct > 100.0f ? 100.0f : (float)phaseMaxPct;
+    if (!isfinite(out)) out = 0.0f;
     if (out > ceiling) { out = ceiling; _satCount++; }
     if (out < 0.0f)    { out = 0.0f;   _satCount++; }
     // Conditional integration: if we are saturated *and* pushing further into the rail, unwind.

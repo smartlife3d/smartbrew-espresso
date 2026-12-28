@@ -12,11 +12,14 @@
 #include "control/shot_history.h"
 #include "control/shot_tail.h"
 #include "scale/scale_manager.h"
+#include "network/ota_service.h"
 #include "logger.h"
 
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <esp_timer.h>
+#include <memory>
+#include <new>
 
 // Mains gap that ends a running shot or flush (see the tick). 300 ms = 15 half-cycles at 50 Hz,
 // short enough that a button release still feels immediate.
@@ -32,9 +35,13 @@ constexpr uint32_t OPEN_WIRE_WARN_INTERVAL_MS = 60000UL;
 constexpr uint32_t OPEN_WIRE_CLEAR_MS = 5000UL;
 // ---- startup pressure blanking (see BrewController::_pBlankActive) -----------------------------
 // The control path reads 0 bar from the moment the shot reaches BREWING until the transducer falls
-// below the release level, or for this long at most.
-constexpr float    SB_PBLANK_RELEASE_BAR = 0.5f;
-constexpr uint32_t SB_PBLANK_MAX_MS      = 1500UL;
+// below the release level, begins rising after an initial vent window, or for this long at most.
+constexpr float    SB_PBLANK_RELEASE_BAR  = 0.5f;
+constexpr uint32_t SB_PBLANK_MIN_VENT_MS  = 200UL;
+constexpr uint32_t SB_PBLANK_MAX_MS       = 600UL;
+// Minimum time a non-latched FAULT stays visible before auto-clearing once AC is gone.
+constexpr uint32_t FAULT_AUTO_CLEAR_MS    = 1000UL;
+constexpr uint32_t FAULT_BTN_HOLD_MS      = 5000UL;
 
 // ---- pre-brew gate ------------------------------------------------------------------------------
 // The settle delay between "every hardware check passed" and "the brew actually starts". It gives
@@ -100,7 +107,7 @@ void BrewController::begin() {
     if (!_eventQueue) _eventQueue = xQueueCreate(16, sizeof(BrewEvent));
 
     _state = BrewState::IDLE;
-    _faults = FAULT_NONE;
+    _faults.store(FAULT_NONE, std::memory_order_release);
     _bootMs = millis();
     _lastTickMs = millis();
     _idleAcActive = false;
@@ -128,11 +135,25 @@ void BrewController::setSimulationMode(bool enable) {
             return;
         }
     } else {
-        _simMode.store(enable, std::memory_order_release);
-        g_pressure.setSimulator(enable);
+        if (_state != BrewState::IDLE || g_ota.isBusy() || g_pressure.isCalibrating()) {
+            SB_LOGW("SET_SIM refused: machine busy, OTA active, or calibrating");
+            return;
+        }
+        if (enable && (_faults.load(std::memory_order_acquire) != FAULT_NONE || g_psm.acPowerPresent())) {
+            SB_LOGW("SET_SIM(true) refused: faulted or mains AC active");
+            return;
+        }
         if (enable) {
             g_psm.forceGateOff();
-        } else if (_state == BrewState::IDLE) {
+            _simMode.store(true, std::memory_order_release);
+            g_pressure.setSimulator(true);
+        } else {
+            _simMode.store(false, std::memory_order_release);
+            _simWeightOverride.store(false, std::memory_order_release);
+            _simWeightG = 0.0f;
+            _simPressOverride = false;
+            _simPressBar = 0.0f;
+            g_pressure.setSimulator(false);
             g_psm.releaseGate();
             if (!g_pid.isManual()) {
                 g_psm.setMode(PsmMode::PASSIVE);
@@ -142,7 +163,130 @@ void BrewController::setSimulationMode(bool enable) {
     SB_LOGI("Controller simulation mode -> %s", enable ? "ENABLED" : "DISABLED");
 }
 
+bool BrewController::setSimWeight(float g) {
+    if (!_simMode.load(std::memory_order_acquire) || g_ota.isBusy() || !isfinite(g) || g < 0.0f) {
+        SB_LOGW("Simulated weight injection refused: controller simulation not active");
+        return false;
+    }
+    if (!_cmdQueue) return false;
+    BrewCommand cmd{CmdType::SET_SIM_WEIGHT, g};
+    return xQueueSend(_cmdQueue, &cmd, 0) == pdTRUE;
+}
+
+void BrewController::clearSimWeight() {
+    if (!_cmdQueue) return;
+    BrewCommand cmd{CmdType::CLEAR_SIM_WEIGHT};
+    xQueueSend(_cmdQueue, &cmd, 0);
+}
+
+bool BrewController::setSimPressure(float bar) {
+    if (!_simMode.load(std::memory_order_acquire) || g_ota.isBusy() || !isfinite(bar)) {
+        SB_LOGW("Simulated pressure injection refused: controller simulation not active");
+        return false;
+    }
+    if (!_cmdQueue) return false;
+    const float clamped = bar < 0.0f ? 0.0f : bar;
+    BrewCommand cmd{CmdType::SET_SIM_PRESSURE, clamped};
+    return xQueueSend(_cmdQueue, &cmd, 0) == pdTRUE;
+}
+
+void BrewController::clearSimPressure() {
+    if (!_cmdQueue) return;
+    BrewCommand cmd{CmdType::CLEAR_SIM_PRESSURE};
+    xQueueSend(_cmdQueue, &cmd, 0);
+}
+
+bool BrewController::requestArm() {
+    if (g_ota.isBusy()) return false;
+    const BrewState st = _state.load(std::memory_order_acquire);
+    if (st != BrewState::IDLE && st != BrewState::FAULT) return false;
+    if (!_cmdQueue) return false;
+    BrewCommand cmd{CmdType::ARM};
+    return xQueueSend(_cmdQueue, &cmd, 0) == pdTRUE;
+}
+
+bool BrewController::acquireOtaMaintenance(uint32_t timeoutMs) {
+    uint8_t expected = 0U;
+    if (!_otaMaintReq.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel)) {
+        return false;
+    }
+    const uint32_t startMs = millis();
+    uint8_t st = 1U;
+    while ((st = _otaMaintReq.load(std::memory_order_acquire)) == 1U &&
+           (uint32_t)(millis() - startMs) < timeoutMs) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (st == 2U) {
+        _otaMaintReq.store(0U, std::memory_order_release);
+        return true;
+    }
+    // Atomically cancel if Core 1 has not yet claimed the request.
+    expected = 1U;
+    if (_otaMaintReq.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel)) {
+        return false;
+    }
+    while ((st = _otaMaintReq.load(std::memory_order_acquire)) == 4U) {
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    _otaMaintReq.store(0U, std::memory_order_release);
+    if (st == 2U) {
+        // Core 1 granted right at timeout expiry: cleanly release so Core 1 is not left wedged.
+        releaseOtaMaintenance(true);
+    }
+    return false;
+}
+
+void BrewController::releaseOtaMaintenance(bool rearmHardware) {
+    _otaReleaseRearm.store(rearmHardware, std::memory_order_release);
+    _otaReleasePending.store(true, std::memory_order_release);
+    const uint32_t startMs = millis();
+    while (_otaReleasePending.load(std::memory_order_acquire) &&
+           (uint32_t)(millis() - startMs) < 200UL) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void BrewController::notifyOtaEnded() {
+    releaseOtaMaintenance(false);
+}
+
+bool BrewController::canReleaseSafetyHolds(uint32_t now) const {
+    // Require live ZC monitoring (acObservationValid) AND sustained observed AC absence so
+    // disarming / rearming can never fabricate apparent AC absence to clear a safety hold.
+    const bool acGoneSustained = g_psm.acObservationValid() && !g_psm.acPowerPresent() &&
+                                 _acLostSinceValid &&
+                                 (uint32_t)(now - _acLostSinceMs) >= SB_AC_LOSS_STOP_MS;
+    if (_failedStopHold && !acGoneSustained) {
+        return false;
+    }
+    if (_passthroughHold) {
+        if (!acGoneSustained) return false;
+        if (g_pressure.isOverRange() || g_pressure.lastBar() >= g_config.safetyPressureBar()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void BrewController::emitProfileActivated(const char* id) {
+    if (!id || !*id) return;
+    // Coalesce all profile activation persistence through one authoritative Core 1 -> Core 0 slot
+    // so rapid switches or a full _eventQueue can never persist an obsolete profile out of order.
+    portENTER_CRITICAL(&_extStopMux);
+    strlcpy(_profilePersistId, id, sizeof(_profilePersistId));
+    _profilePersistPending.store(true, std::memory_order_release);
+    portEXIT_CRITICAL(&_extStopMux);
+}
+
 bool BrewController::requestStart(char* errBuf, size_t errBufLen) {
+    if (g_ota.isBusy()) {
+        if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "OTA update in progress");
+        return false;
+    }
+    if (g_pressure.isCalibrating()) {
+        if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "zero calibration in progress");
+        return false;
+    }
     if (_state != BrewState::IDLE) {
         if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "machine not idle (%s)", brewStateName(_state));
         return false;
@@ -171,10 +315,31 @@ bool BrewController::requestStop(const char* reason) {
     if (!_cmdQueue) return false;
     BrewCommand cmd{CmdType::STOP};
     if (reason) strlcpy(cmd.strArg, reason, sizeof(cmd.strArg));
-    return xQueueSend(_cmdQueue, &cmd, 0) == pdTRUE;
+    if (xQueueSend(_cmdQueue, &cmd, 0) == pdTRUE) {
+        return true;
+    }
+    // Queue full: latch stop via priority flag so Core 1 never drops a stop request.
+    portENTER_CRITICAL(&_extStopMux);
+    strlcpy(_extStopReason, (reason && *reason) ? reason : "stop command", sizeof(_extStopReason));
+    portEXIT_CRITICAL(&_extStopMux);
+    _extStopPending.store(true, std::memory_order_release);
+    SB_LOGW("Command queue full - STOP latched via priority flag");
+    return true;
 }
 
 bool BrewController::requestFlush(float seconds, char* errBuf, size_t errBufLen) {
+    if (g_ota.isBusy()) {
+        if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "OTA update in progress");
+        return false;
+    }
+    if (g_pressure.isCalibrating()) {
+        if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "zero calibration in progress");
+        return false;
+    }
+    if (!_simMode && (!g_psm.isArmed() || !g_button.isArmed())) {
+        if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "power stage or button disarmed");
+        return false;
+    }
     if (_state != BrewState::IDLE && _state != BrewState::PREPARING) {
         if (errBuf && errBufLen > 0) snprintf(errBuf, errBufLen, "machine busy (%s)", brewStateName(_state));
         return false;
@@ -234,11 +399,12 @@ bool BrewController::loadProfile(const char* id) {
 }
 
 void BrewController::setFault(uint32_t bit, const char* why) {
-    if (_faults & bit) return;
-    _faults |= bit;
+    const uint32_t prev = _faults.fetch_or(bit, std::memory_order_acq_rel);
+    if (prev & bit) return;
+    const uint32_t cur = prev | bit;
     SB_LOGE("FAULT 0x%04X set: %s", (unsigned)bit, why);
     if (_eventQueue) {
-        BrewEvent evt{EventType::FAULT_SET, _state, _faults, 0, _peakBar, 0.0f, ""};
+        BrewEvent evt{EventType::FAULT_SET, _state.load(std::memory_order_relaxed), cur, 0, _peakBar, 0.0f, ""};
         strlcpy(evt.reason, why ? why : "fault", sizeof(evt.reason));
         xQueueSend(_eventQueue, &evt, 0);
     }
@@ -260,13 +426,12 @@ void BrewController::setFault(uint32_t bit, const char* why) {
 // -------------------------------------------------------------------------------------------------
 void BrewController::engagePassthroughHold(uint32_t faultBit, const char* why) {
     if (_passthroughHold) return;
+    // Cut the gate FIRST before logging or queuing events.
+    g_psm.forceGateOff();
     _passthroughHold = true;
     _passthroughHoldFault = faultBit;
 
     setFault(faultBit, why);
-
-    // Immediate water cut and latch it.
-    g_psm.forceGateOff();
 
     // The passive-observation window is over: the machine is no longer pumping normally.
     _idleAcActive = false;
@@ -279,20 +444,62 @@ void BrewController::engagePassthroughHold(uint32_t faultBit, const char* why) {
             "It stays closed until the machine releases the AC.", why ? why : "safety condition");
 }
 
+void BrewController::enterStopNow(uint32_t now, const char* reason,
+                                  uint32_t faultBit, const char* faultWhy) {
+    // Safety-triggered stops inhibit the gate BEFORE any fault logging or queue sends,
+    // without duplicating forceGateOff().
+    if (faultBit != FAULT_NONE) {
+        g_psm.forceGateOff();
+        setFault(faultBit, faultWhy ? faultWhy : reason);
+    }
+    if (_state == BrewState::STOPPING) {
+        return;
+    }
+    if (_state == BrewState::PREPARING) {
+        // The brew has not started yet: there is nothing to stop on the machine, so
+        // cancel the pending start instead of pulsing the machine's stop button.
+        abortPreBrew((reason && *reason) ? reason : "cancelled by the operator");
+        return;
+    }
+    if (!_simMode && _state == BrewState::IDLE && !g_psm.acPowerPresent()) {
+        return;
+    }
+    const char* why = (reason && *reason) ? reason : (_simMode ? "simulation stop" : "stop command");
+    // 1. Cut water immediately (if not already cut above)
+    if (faultBit == FAULT_NONE) {
+        g_psm.forceGateOff();
+    }
+    g_pid.clearManual();
+    SB_LOGI("[STOP] Stop requested - %s", why);
+
+    if (!_simMode) {
+        // 2. Pulse stop button if machine was active or in IDLE with AC present (A4)
+        g_button.requestPulse(ButtonPurpose::STOP);
+    }
+    if (!_flushingSession) _shotStopMs = now;
+    _stopPulseRetried = false;
+    enterState(BrewState::STOPPING, why);
+}
+
 void BrewController::enterState(BrewState s, const char* why) {
     if (_state == s) {
         if (s == BrewState::IDLE) {
             g_button.cancelPending();
-            g_psm.releaseGate();
-            if (!g_pid.isManual()) {
-                g_psm.setMode(PsmMode::PASSIVE);
+            // Gate release depends only on Core 1's granted _otaMaintOwned (not pending OTA
+            // admission g_ota.isBusy()), so a rejected OTA request cannot strand the gate off.
+            if (!_otaMaintOwned && !_simMode && !_passthroughHold && !_failedStopHold) {
+                g_psm.releaseGate();
+                if (!g_pid.isManual()) {
+                    g_psm.setMode(PsmMode::PASSIVE);
+                }
             }
         }
         return;
     }
     SB_LOGI("State %s -> %s (%s)", brewStateName(_state), brewStateName(s), why);
     if (s == BrewState::STOPPING) {
-        _stopRequestMs = _nowMs ? _nowMs : millis();
+        _stopRequestMs    = _nowMs;
+        _stopRequestValid = true;
         // The pump is about to stop, and the last of the coffee is still draining out of the
         // grouphead. Open the settling window now - while the state still says BREWING, so the
         // window knows this was a real shot and not a rinse.
@@ -303,38 +510,54 @@ void BrewController::enterState(BrewState s, const char* why) {
         openWeightSettle(_nowMs);
         // Remember why the shot is ending so the final summary can report it.
         strlcpy(_stopReason, (why && *why) ? why : "stopped", sizeof(_stopReason));
+    } else if (s == BrewState::FAULT) {
+        _stopRequestValid = false;
+        _stopRequestMs    = 0;
+        _faultEnteredMs   = _nowMs;
+    } else {
+        _stopRequestValid = false;
+        _stopRequestMs    = 0;
     }
     _state = s;
     if (_state == BrewState::IDLE) {
         _flushingSession = false;
         _flushPending = false;
         g_button.cancelPending(); // A3: cancel any queued pulse when leaving STOPPING
-        g_psm.releaseGate();      // R2-01: clear force-off latch when returning to IDLE
         _passthroughHold = false; // the hold is over once normal gate control resumes
         _passthroughHoldFault = FAULT_NONE;
+        _failedStopHold = false;
         _prepActive = false;      // a pending pre-brew start does not survive an idle transition
         _prepTareIssued = false;
         _prepTareVerified = false;
         _prepSensorFaultSinceMs = 0;
         _prepReadyMs = 0;
         _prepLaunchAtMs = 0;
-        if (!g_pid.isManual()) {
-            g_psm.setMode(PsmMode::PASSIVE); // A1: passive 100% passthrough
+        if (!_otaMaintOwned && !_simMode) {
+            g_psm.releaseGate();  // R2-01: clear force-off latch when returning to real IDLE
+            if (!g_pid.isManual()) {
+                g_psm.setMode(PsmMode::PASSIVE); // A1: passive 100% passthrough
+            }
         }
         // Apply a profile activation that was requested while the machine was busy. This is the
         // only place the phase table is ever swapped, and it happens with no shot running.
         if (_pendingProfileId[0]) {
-            const char* want = _pendingProfileId;
+            char want[sizeof(_pendingProfileId)];
+            strlcpy(want, _pendingProfileId, sizeof(want));
             _pendingProfileId[0] = '\0';   // clear first: loadById() must not be able to re-enter
             if (g_profile.loadById(want)) {
                 SB_LOGI("Deferred profile '%s' loaded on return to IDLE", want);
+                emitProfileActivated(want);
             } else {
                 SB_LOGW("Deferred profile '%s' failed to load", want);
             }
         }
     } else if (_state == BrewState::STARTING || _state == BrewState::BREWING ||
                _state == BrewState::FLUSHING) {
-        g_psm.releaseGate();
+        if (_simMode || _otaMaintOwned) {
+            g_psm.forceGateOff();
+        } else {
+            g_psm.releaseGate();
+        }
         g_psm.setMode(PsmMode::PROFILE);
         if (_state == BrewState::BREWING) {
             _historyDecimate = 0; // R3-08: clean 100 ms alignment from shot start
@@ -348,15 +571,30 @@ void BrewController::enterState(BrewState s, const char* why) {
         g_psm.forceGateOff();
     }
     if (_eventQueue) {
-        BrewEvent evt{EventType::STATE_CHANGED, s, _faults, 0, _peakBar, 0.0f, ""};
+        BrewEvent evt{EventType::STATE_CHANGED, s, _faults.load(std::memory_order_relaxed), 0, _peakBar, 0.0f, ""};
         strlcpy(evt.reason, why ? why : "", sizeof(evt.reason));
         xQueueSend(_eventQueue, &evt, 0);
     }
 }
 
 bool BrewController::pollEvent(BrewEvent& evt) {
-    if (!_eventQueue) return false;
-    return xQueueReceive(_eventQueue, &evt, 0) == pdTRUE;
+    if (_profilePersistPending.load(std::memory_order_acquire)) {
+        bool pending = false;
+        portENTER_CRITICAL(&_extStopMux);
+        if (_profilePersistPending.load(std::memory_order_relaxed)) {
+            _profilePersistPending.store(false, std::memory_order_relaxed);
+            pending = true;
+            evt = BrewEvent{EventType::PROFILE_ACTIVATED, _state.load(std::memory_order_relaxed),
+                            _faults.load(std::memory_order_relaxed), 0, _peakBar, 0.0f, ""};
+            strlcpy(evt.reason, _profilePersistId, sizeof(evt.reason));
+        }
+        portEXIT_CRITICAL(&_extStopMux);
+        if (pending) return true;
+    }
+    if (_eventQueue && xQueueReceive(_eventQueue, &evt, 0) == pdTRUE) {
+        return true;
+    }
+    return false;
 }
 
 void BrewController::snapshot(Telemetry& out) const {
@@ -393,7 +631,7 @@ bool BrewController::telemetryBin(uint8_t* out, size_t cap, size_t* outLen) {
     memset(&h, 0, sizeof(h));
     h.magic   = SB_TELEMETRY_MAGIC;
     h.version = SB_TELEMETRY_VERSION;
-    h.seq     = _frameSeq++;
+    h.seq     = (uint16_t)_frameSeq.fetch_add(1, std::memory_order_relaxed);
     h.t_ms    = t.tMs;
 
     switch (t.state) {
@@ -422,14 +660,14 @@ bool BrewController::telemetryBin(uint8_t* out, size_t cap, size_t* outLen) {
     if (t.scaleConn)      h.flags |= SB_FLAG_SCALE_CONNECTED;
     if (t.sensorOpenWarn) h.flags |= SB_FLAG_SENSOR_OPEN;
     if (_simMode)         h.flags |= SB_FLAG_SIMULATION;
-    if (_settle.active() && !_flushingSession) h.flags |= SB_FLAG_WEIGHT_SETTLING;
+    if (t.weightSettling) h.flags |= SB_FLAG_WEIGHT_SETTLING;
 
     h.phase_idx = t.phaseIdx;
     h.phase_pct = t.phasePct;
     h.psm_pct   = t.psmPct;
     h.scale_bat = t.scaleBat;
     h.ac_hz     = t.acHz;
-    h.faults    = _faults;
+    h.faults    = t.faults;
 
     // Scaled integers - same precision the JSON used to print.
     auto clampU16 = [](float v, float maxVal) -> uint16_t {
@@ -498,6 +736,10 @@ bool BrewController::runPreBrewChecks(uint32_t now, char* fail, size_t failLen) 
             prof.name[0] ? prof.name : "unnamed", g_profile.phaseCount(),
             prof.targetWeightG, prof.maxTotalTimeSec);
 
+    // --- exclusive maintenance / calibration checks --------------------------------------------
+    if (g_ota.isBusy()) return setFail("OTA firmware update is in progress");
+    if (g_pressure.isCalibrating()) return setFail("zero-pressure calibration is in progress");
+
     // --- profile -------------------------------------------------------------------------------
     if (!g_profile.loaded()) return setFail("no profile loaded");
     if (g_profile.phaseCount() == 0) return setFail("the loaded profile has no phases");
@@ -538,6 +780,9 @@ bool BrewController::runPreBrewChecks(uint32_t now, char* fail, size_t failLen) 
     if (g_pressure.source() == PressureSource::NONE) {
         return setFail("no pressure source is available");
     }
+    if (g_pressure.isCommFault()) {
+        return setFail("ADS1115 I2C pressure sensor communication lost");
+    }
     if (g_pressure.isOverRange()) {
         // The gate confirms a faulty transducer over a short window instead of trusting a single
         // sample - see PREPARE_SENSOR_CONFIRM_MS. The reason is recorded here and the abort
@@ -558,6 +803,8 @@ bool BrewController::runPreBrewChecks(uint32_t now, char* fail, size_t failLen) 
                 sizeof(_prepSensorFaultReason));
         SB_LOGW("[PRE-BREW]   transducer   FAULT - open circuit; confirming for %lu ms",
                 (unsigned long)PREPARE_SENSOR_CONFIRM_MS);
+    } else if (g_pressure.lastBar() >= g_config.safetyPressureBar()) {
+        return setFail("line pressure is already at or above the safety cut-off");
     } else {
         SB_LOGI("[PRE-BREW]   transducer   OK - source %s, node %.0f mV, %.2f bar",
                 pSrc, g_pressure.lastMv(), g_pressure.lastBar());
@@ -628,6 +875,14 @@ void BrewController::abortPreBrew(const char* why, bool alreadyLogged) {
 }
 
 void BrewController::servicePreBrew(uint32_t now) {
+    if (g_ota.isBusy()) {
+        abortPreBrew("OTA firmware update started during preparation");
+        return;
+    }
+    if (g_pressure.isCalibrating()) {
+        abortPreBrew("zero calibration active during preparation");
+        return;
+    }
     // The machine must not be pumping while the gate is open - if somebody pressed the machine's
     // own brew button in the meantime, the controller must not add a second one.
     if (g_psm.acPowerPresent()) {
@@ -636,16 +891,37 @@ void BrewController::servicePreBrew(uint32_t now) {
     }
 
     // --- pressure transducer confirmation -----------------------------------------------------
-    // A transducer that read faulty when the gate opened gets a short window to recover. Only a
-    // condition that persists blocks the shot.
+    // A transducer that reads faulty (either when the gate opened or newly during tare/settle)
+    // gets a short window to recover. Only a condition that persists blocks the shot.
+    const bool sensorCommFault = g_pressure.isCommFault();
+    const bool sensorOverRange = g_pressure.isOverRange();
+    const bool sensorOpenWire  = g_pressure.isOpenWire();
+    const bool sensorFaultyNow = sensorCommFault || sensorOverRange || sensorOpenWire;
+    if (sensorFaultyNow && _prepSensorFaultSinceMs == 0) {
+        _prepSensorFaultSinceMs = now;
+        if (sensorCommFault) {
+            strlcpy(_prepSensorFaultReason,
+                    "ADS1115 I2C pressure sensor communication lost during preparation",
+                    sizeof(_prepSensorFaultReason));
+        } else if (sensorOverRange) {
+            strlcpy(_prepSensorFaultReason,
+                    "the pressure transducer became saturated during preparation",
+                    sizeof(_prepSensorFaultReason));
+        } else {
+            strlcpy(_prepSensorFaultReason,
+                    "pressure transducer signal lost (open circuit) during preparation",
+                    sizeof(_prepSensorFaultReason));
+        }
+        SB_LOGW("[PRE-BREW]   transducer   FAULT during preparation; confirming for %lu ms",
+                (unsigned long)PREPARE_SENSOR_CONFIRM_MS);
+    }
     if (_prepSensorFaultSinceMs != 0) {
-        const bool stillFaulty = g_pressure.isOverRange() || g_pressure.isOpenWire();
-        if (!stillFaulty) {
+        if (!sensorFaultyNow) {
             SB_LOGI("[PRE-BREW]   transducer   RECOVERED - node %.0f mV, %.2f bar",
                     g_pressure.lastMv(), g_pressure.lastBar());
             _prepSensorFaultSinceMs = 0;
             _prepSensorFaultReason[0] = '\0';
-        } else if (now - _prepSensorFaultSinceMs >= PREPARE_SENSOR_CONFIRM_MS) {
+        } else if ((uint32_t)(now - _prepSensorFaultSinceMs) >= PREPARE_SENSOR_CONFIRM_MS) {
             SB_LOGE("[PRE-BREW] Hardware check FAILED - %s. The brew was not started.",
                     _prepSensorFaultReason);
             abortPreBrew(_prepSensorFaultReason, true);
@@ -697,7 +973,7 @@ void BrewController::servicePreBrew(uint32_t now) {
             }
         }
 
-        if (!_prepTareVerified && now >= _prepTareDeadlineMs) {
+        if (!_prepTareVerified && (int32_t)(now - _prepTareDeadlineMs) >= 0) {
             char why[80];
             snprintf(why, sizeof(why),
                      "the scale did not confirm the tare within %lu ms",
@@ -725,14 +1001,59 @@ void BrewController::servicePreBrew(uint32_t now) {
         return;
     }
 
-    if (now >= _prepLaunchAtMs) {
+    if ((int32_t)(now - _prepLaunchAtMs) >= 0) {
+        // Final pre-launch recheck: conditions may have changed during tare/settle.
+        if (g_ota.isBusy()) {
+            abortPreBrew("OTA update started right before launch");
+            return;
+        }
+        if (g_pressure.isCalibrating()) {
+            abortPreBrew("zero calibration started right before launch");
+            return;
+        }
+        if (!g_profile.loaded() || g_profile.phaseCount() == 0) {
+            abortPreBrew("profile no longer loaded at launch");
+            return;
+        }
+        if (!g_psm.isArmed()) {
+            abortPreBrew("power stage disarmed during preparation");
+            return;
+        }
+        if (g_psm.acPowerPresent()) {
+            abortPreBrew("machine pump became active right before launch");
+            return;
+        }
+        if (!g_button.isArmed()) {
+            abortPreBrew("virtual brew button disarmed during preparation");
+            return;
+        }
+        if (g_pressure.source() == PressureSource::NONE || g_pressure.isCommFault() ||
+            g_pressure.isOverRange() || g_pressure.isOpenWire()) {
+            abortPreBrew("pressure transducer faulty right before launch");
+            return;
+        }
+        if (g_pressure.lastBar() >= g_config.safetyPressureBar()) {
+            abortPreBrew("line pressure at or above safety cut-off right before launch");
+            return;
+        }
+        if (_prepTareVerified && !g_scale.connected()) {
+            abortPreBrew("scale disconnected right before launch");
+            return;
+        }
         _prepActive = false;
         launchBrew(now);
     }
 }
 
 void BrewController::beginShotRun(uint32_t now, bool simulated) {
-    if (!_passthroughHold) _faults = FAULT_NONE;
+    // Flush any previous shot still waiting on post-shot settling before resetting capture/cal state.
+    if (_shotPendingSave) {
+        finalizeShotSave();
+    }
+    if (!_passthroughHold) {
+        _faults.store(FAULT_NONE, std::memory_order_release);
+        _sensorFaultFromComm = false;
+    }
     _peakBar = 0.0f;
     _peakLogged = false;
     _wMaxSeen = 0.0f;
@@ -743,11 +1064,13 @@ void BrewController::beginShotRun(uint32_t now, bool simulated) {
     _historyDecimate = 0;
     _settle.reset();   // a new shot starts with no post-shot tail to follow
     _stoppedByWeightCutoff = false;
+    _shotHadScale = !simulated && g_scale.connected();
     _settleOutcome = WeightSettleResult::OPEN;
     // The reading at this moment is the trapped line pressure (see _pBlankActive), so the rate and
     // the PID start from 0 bar, which is what the control path sees until the blanking ends.
     _pBlankActive  = !simulated;
     _pBlankStartMs = 0;
+    _pBlankMinBar  = 100.0f;
     _flowRate.reset(0.0f);
     _flowCal.reset();
     g_pid.reset(0.0f);
@@ -790,18 +1113,26 @@ void BrewController::launchBrew(uint32_t now) {
 // -------------------------------------------------------------------------------------------------
 void BrewController::openWeightSettle(uint32_t now) {
     if (_simMode || _flushingSession) return;      // a simulation or a rinse has no cup to fill
-    if (!g_scale.connected()) return;              // nothing to watch
     if (_state != BrewState::BREWING && _state != BrewState::STARTING) return;
 
-    _settle.open(now, g_scale.grams());
+    // Consume the coherent tick snapshot (connection state + weight captured together under
+    // _readingsMux), falling back to a single coherent snapshot if STOP arrived before step 3b.
+    const ScaleSnapshot snap = _tickScaleSnapValid ? _tickScaleSnap : g_scale.snapshot(now);
+    if (snap.state != ScaleState::CONNECTED) return;
+
+    _settle.open(now, snap.valid ? snap.grams : 0.0f);
     SB_LOGI("[SETTLE] Post-shot weight settling started at %.1f g - watching the cup fill",
             _settle.finalWeightG());
 }
 
-void BrewController::serviceWeightSettle(uint32_t now, float weightG) {
+void BrewController::serviceWeightSettle(uint32_t now, const ScaleSnapshot& snap) {
     if (!_settle.active()) return;
 
-    const WeightSettleResult r = _settle.update(now, weightG, g_scale.connected());
+    // Use the snapshot's captured link state (CONNECTED or STALE) and weight together so brief
+    // >500 ms BLE jitter does not abort settling and a mid-tick disconnect cannot create a mismatch.
+    const bool  linked  = (snap.state == ScaleState::CONNECTED || snap.state == ScaleState::STALE);
+    const float weightG = snap.valid ? snap.grams : 0.0f;
+    const WeightSettleResult r = _settle.update(now, weightG, linked);
     // The running maximum is the yield in the cup, whether the window is still open or has just
     // closed. It is kept here so the ledger can record it even if the next shot starts first.
     _settledYieldG = _settle.finalWeightG();
@@ -878,7 +1209,8 @@ void BrewController::finalizeShotSave() {
     _flowCal.reset();
 
     if (_eventQueue) {
-        BrewEvent evt{EventType::SHOT_COMPLETED, BrewState::IDLE, _faults, _pendingShotDurMs,
+        BrewEvent evt{EventType::SHOT_COMPLETED, BrewState::IDLE,
+                      _faults.load(std::memory_order_relaxed), _pendingShotDurMs,
                       _pendingShotPeakBar, _settledYieldG, "shot complete", learnedLag,
                       learnedFlowScale};
         xQueueSend(_eventQueue, &evt, 0);
@@ -901,12 +1233,29 @@ void BrewController::closeWeightSettle(const char* why) {
 // would look like it lies in the future (FAULT_BTN_NO_ACK on a flush start, an instant "max brew
 // time" stop of a simulated shot, the pre-brew grace windows skipped).
 void BrewController::processCommands(uint32_t now) {
+    // Service priority external-stop latch first so a stop is never lost even if _cmdQueue filled.
+    if (_extStopPending.exchange(false, std::memory_order_acquire)) {
+        char stopWhy[40] = {0};
+        portENTER_CRITICAL(&_extStopMux);
+        strlcpy(stopWhy, _extStopReason, sizeof(stopWhy));
+        portEXIT_CRITICAL(&_extStopMux);
+        enterStopNow(now, stopWhy);
+    }
+
     if (!_cmdQueue) return;
     BrewCommand cmd;
 
     while (xQueueReceive(_cmdQueue, &cmd, 0) == pdTRUE) {
         switch (cmd.type) {
             case CmdType::START:
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("START refused: OTA update in progress");
+                    break;
+                }
+                if (g_pressure.isCalibrating()) {
+                    SB_LOGW("START refused: zero calibration in progress");
+                    break;
+                }
                 if (_state != BrewState::IDLE) {
                     SB_LOGW("START ignored: machine not idle (%s)", brewStateName(_state));
                     break;
@@ -923,8 +1272,9 @@ void BrewController::processCommands(uint32_t now) {
                 g_button.cancelPending();
 
                 if (_simMode) {
+                    _simLastActivityMs = now;
                     beginShotRun(now, true);
-                    _simP  = 0.0f;
+                    _simP  = _simPressOverride ? _simPressBar : 0.0f;
                     _simF  = 0.0f;
                     _simW  = 0.0f;
                     _simWf = 0.0f;
@@ -947,41 +1297,25 @@ void BrewController::processCommands(uint32_t now) {
                 break;
 
             case CmdType::STOP:
-                if (_state == BrewState::STOPPING) {
-                    break;
-                }
-                if (_state == BrewState::PREPARING) {
-                    // The brew has not started yet: there is nothing to stop on the machine, so
-                    // cancel the pending start instead of pulsing the machine's stop button.
-                    abortPreBrew(cmd.strArg[0] ? cmd.strArg : "cancelled by the operator");
-                    break;
-                }
-                if (!_simMode && _state == BrewState::IDLE && !g_psm.acPowerPresent()) {
-                    break;
-                }
-                // 1. Cut water immediately
-                g_psm.forceGateOff();
-                g_pid.clearManual();
-                SB_LOGI("[STOP] Stop requested - %s",
-                        cmd.strArg[0] ? cmd.strArg : "stop command");
-
-                if (_simMode) {
-                    if (!_flushingSession) _shotStopMs = now;
-                    _stopPulseRetried = false;
-                    enterState(BrewState::STOPPING, cmd.strArg[0] ? cmd.strArg : "simulation stop");
-                } else {
-                    // 2. Pulse stop button if machine was active or in IDLE with AC present (A4)
-                    g_button.requestPulse(ButtonPurpose::STOP);
-                    if (!_flushingSession) _shotStopMs = now;
-                    _stopPulseRetried = false;
-                    enterState(BrewState::STOPPING, cmd.strArg[0] ? cmd.strArg : "stop command");
-                }
+                enterStopNow(now, cmd.strArg);
                 break;
 
             case CmdType::FLUSH: {
                 // Grouphead flush. Wake the machine with a start pulse, then hold a fixed low duty
                 // for the requested time: no profile, no PID, no weight cutoff. It is a rinse, not
                 // a shot, so nothing in the brew pipeline is touched.
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("FLUSH refused: OTA update in progress");
+                    break;
+                }
+                if (g_pressure.isCalibrating()) {
+                    SB_LOGW("FLUSH refused: zero calibration in progress");
+                    break;
+                }
+                if (!_simMode && (!g_psm.isArmed() || !g_button.isArmed())) {
+                    SB_LOGW("FLUSH refused: power stage or virtual button disarmed");
+                    break;
+                }
                 if (_state != BrewState::IDLE && _state != BrewState::PREPARING) {
                     SB_LOGW("FLUSH ignored: machine busy (%s)", brewStateName(_state));
                     break;
@@ -1003,7 +1337,10 @@ void BrewController::processCommands(uint32_t now) {
                 }
                 _settle.reset();
                 g_scale.resetRegression();
-                if (!_passthroughHold) _faults = FAULT_NONE;
+                if (!_passthroughHold) {
+                    _faults.store(FAULT_NONE, std::memory_order_release);
+                    _sensorFaultFromComm = false;
+                }
                 _flushPending = true;
                 _flushingSession = true;
                 _flushDurationMs = (uint32_t)(secs * 1000.0f);
@@ -1012,7 +1349,8 @@ void BrewController::processCommands(uint32_t now) {
                 _startRequestMs = now;
 
                 if (_simMode) {
-                    _simP = 9.0f;
+                    _simLastActivityMs = now;
+                    _simP = _simPressOverride ? _simPressBar : 9.0f;
                     _simF = 5.5f;
                     _flushPending = false;
                     _flushUntilMs = now + _flushDurationMs;
@@ -1056,6 +1394,10 @@ void BrewController::processCommands(uint32_t now) {
                 break;
 
             case CmdType::OVERRIDE_PRESSURE:
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("OVERRIDE_PRESSURE refused: OTA update in progress");
+                    break;
+                }
                 _overrideActive = true;
                 _overrideBar    = constrain(cmd.value, 0.0f, 16.0f);
                 g_profile.overrideTarget(_overrideBar);
@@ -1070,6 +1412,10 @@ void BrewController::processCommands(uint32_t now) {
                 break;
 
             case CmdType::MANUAL_POWER:
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("MANUAL_POWER refused: OTA update in progress");
+                    break;
+                }
                 g_pid.setManualPct(cmd.value);
                 SB_LOGI("Manual power -> %.0f %%", cmd.value);
                 break;
@@ -1081,7 +1427,9 @@ void BrewController::processCommands(uint32_t now) {
 
             case CmdType::LOAD_PROFILE:
                 if (_state == BrewState::IDLE) {
-                    if (!g_profile.loadById(cmd.strArg)) {
+                    if (g_profile.loadById(cmd.strArg)) {
+                        emitProfileActivated(g_profile.profile().id);
+                    } else {
                         SB_LOGW("Failed to load profile '%s'", cmd.strArg);
                     }
                 } else {
@@ -1096,20 +1444,92 @@ void BrewController::processCommands(uint32_t now) {
 
             case CmdType::SET_SIM: {
                 const bool enable = (cmd.value > 0.5f);
-                _simMode.store(enable, std::memory_order_release);
-                g_pressure.setSimulator(enable);
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("SET_SIM refused: OTA update in progress");
+                    break;
+                }
+                if (_state != BrewState::IDLE) {
+                    // Reject toggling SIM on OR off during an active session so simulation cannot
+                    // drop mid-shot into real hardware control without pre-brew validation.
+                    SB_LOGW("SET_SIM(%s) refused: machine not idle (%s)",
+                            enable ? "true" : "false", brewStateName(_state));
+                    break;
+                }
                 if (enable) {
+                    if (_faults.load(std::memory_order_acquire) != FAULT_NONE ||
+                        g_psm.acPowerPresent() || g_pressure.isCalibrating()) {
+                        SB_LOGW("SET_SIM refused: faulted, calibrating, or mains AC active (faults=0x%lX ac=%d)",
+                                (unsigned long)_faults.load(std::memory_order_relaxed),
+                                g_psm.acPowerPresent() ? 1 : 0);
+                        break;
+                    }
+                    _simLastActivityMs = now;
                     g_psm.forceGateOff();
-                } else if (_state == BrewState::IDLE) {
-                    g_psm.releaseGate();
-                    if (!g_pid.isManual()) {
-                        g_psm.setMode(PsmMode::PASSIVE);
+                    _simMode.store(true, std::memory_order_release);
+                    g_pressure.setSimulator(true);
+                } else {
+                    _simLastActivityMs = 0;
+                    _simMode.store(false, std::memory_order_release);
+                    _simWeightOverride.store(false, std::memory_order_release);
+                    _simWeightG = 0.0f;
+                    _simPressOverride = false;
+                    _simPressBar = 0.0f;
+                    g_pressure.setSimulator(false);
+                    if (!_passthroughHold && !_failedStopHold) {
+                        g_psm.releaseGate();
+                        if (!g_pid.isManual()) {
+                            g_psm.setMode(PsmMode::PASSIVE);
+                        }
                     }
                 }
                 break;
             }
 
+            case CmdType::SET_SIM_WEIGHT:
+                if (_otaMaintOwned || g_ota.isBusy() || !_simMode.load(std::memory_order_acquire) ||
+                    !isfinite(cmd.value) || cmd.value < 0.0f) {
+                    SB_LOGW("SET_SIM_WEIGHT refused: controller simulation not active");
+                    break;
+                }
+                _simWeightG = cmd.value;
+                _simWeightOverride.store(true, std::memory_order_release);
+                _simLastActivityMs = now;
+                break;
+
+            case CmdType::CLEAR_SIM_WEIGHT:
+                _simWeightOverride.store(false, std::memory_order_release);
+                _simWeightG = 0.0f;
+                break;
+
+            case CmdType::SET_SIM_PRESSURE:
+                if (_otaMaintOwned || g_ota.isBusy() || !_simMode.load(std::memory_order_acquire) ||
+                    !isfinite(cmd.value)) {
+                    SB_LOGW("SET_SIM_PRESSURE refused: controller simulation not active");
+                    break;
+                }
+                _simPressBar      = cmd.value < 0.0f ? 0.0f : cmd.value;
+                _simPressOverride = true;
+                _simP             = _simPressBar;
+                _simLastActivityMs = now;
+                g_pressure.setSimBar(_simPressBar);
+                break;
+
+            case CmdType::CLEAR_SIM_PRESSURE:
+                _simPressOverride = false;
+                _simPressBar      = 0.0f;
+                break;
+
             case CmdType::RESET:
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("RESET refused: OTA update in progress");
+                    break;
+                }
+                if ((_failedStopHold || _passthroughHold) && !canReleaseSafetyHolds(now)) {
+                    // Preserve safety-hold inhibition until sustained machine AC absence is confirmed.
+                    g_psm.forceGateOff();
+                    SB_LOGW("RESET refused to release safety hold while mains AC or fault persists");
+                    break;
+                }
                 g_button.abort();
                 g_profile.stop();
                 _prepActive       = false;
@@ -1118,7 +1538,14 @@ void BrewController::processCommands(uint32_t now) {
                 _prepSensorFaultSinceMs = 0;
                 _prepReadyMs      = 0;
                 _prepLaunchAtMs   = 0;
-                _faults = FAULT_NONE;
+                _faults.store(FAULT_NONE, std::memory_order_release);
+                _sensorFaultFromComm = false;
+                _faultEnteredMs = 0;
+                _stopRequestValid = false;
+                _stopRequestMs = 0;
+                _failedStopHold = false;
+                _passthroughHold = false;
+                _passthroughHoldFault = FAULT_NONE;
                 _peakBar = 0.0f;
                 _peakLogged = false;
                 _overrideActive = false;
@@ -1131,6 +1558,10 @@ void BrewController::processCommands(uint32_t now) {
                 _idleStartMs = 0;
                 _shotStartMs = _shotStopMs = 0;
                 _simW = _simWf = 0.0f;
+                _simWeightOverride.store(false, std::memory_order_release);
+                _simWeightG = 0.0f;
+                _simPressOverride = false;
+                _simPressBar = 0.0f;
                 _historyDecimate = 0;
                 g_history.resetCapture();
                 g_psm.releaseGate();
@@ -1140,11 +1571,22 @@ void BrewController::processCommands(uint32_t now) {
                 break;
 
             case CmdType::CLEAR_FAULTS: {
-                const bool hadTopology   = (_faults & FAULT_TOPOLOGY) != 0;
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("CLEAR_FAULTS refused: OTA update in progress");
+                    break;
+                }
+                const uint32_t prevFaults  = _faults.load(std::memory_order_acquire);
+                const bool hadTopology     = (prevFaults & FAULT_TOPOLOGY) != 0;
                 const bool passthroughHeld = _passthroughHold;
-                _faults = FAULT_NONE;
+                const bool failedStopHeld  = _failedStopHold;
+                const bool holdsReleasable = canReleaseSafetyHolds(now);
+                const bool acGoneSustained = g_psm.acObservationValid() && !g_psm.acPowerPresent() &&
+                                             _acLostSinceValid &&
+                                             (uint32_t)(now - _acLostSinceMs) >= SB_AC_LOSS_STOP_MS;
+                _faults.store(FAULT_NONE, std::memory_order_release);
+                _sensorFaultFromComm = false;
 
-                if (passthroughHeld) {
+                if (passthroughHeld && !holdsReleasable) {
                     // A passthrough safety hold is still in force. The condition that caused it
                     // (over-pressure / saturated sensor while the machine drives the pump) has not
                     // been shown to be gone, so the gate stays closed.
@@ -1152,29 +1594,83 @@ void BrewController::processCommands(uint32_t now) {
                     setFault(_passthroughHoldFault ? _passthroughHoldFault : FAULT_OVER_PRESSURE,
                              "passthrough safety hold still active; gate held LOW");
                     SB_LOGW("CLEAR_FAULTS refused: passthrough safety hold still active");
-                } else if (!g_psm.acPowerPresent()) {
+                } else if (failedStopHeld && !holdsReleasable) {
+                    // A stop pulse failed while mains AC stayed present. Never restore passthrough
+                    // until sustained machine AC release is confirmed.
+                    g_psm.forceGateOff();
+                    setFault(FAULT_BTN_NO_ACK, "failed-stop hold active until mains AC releases");
+                    SB_LOGW("CLEAR_FAULTS refused: failed-stop hold active while mains AC still present");
+                } else if (acGoneSustained) {
+                    _failedStopHold = false;
+                    _passthroughHold = false;
+                    _passthroughHoldFault = FAULT_NONE;
                     _idleAcActive = false;
                     _idleAcSinceMs = 0;
                     enterState(BrewState::IDLE, "faults cleared");
+                    SB_LOGI("Faults cleared");
                 } else if (hadTopology) {
                     // The permanent-mains condition is still present. Hold the gate LOW.
                     g_psm.forceGateOff();
                     setFault(FAULT_TOPOLOGY, "mains AC still active; gate held LOW");
                     SB_LOGW("CLEAR_FAULTS: mains AC still active under topology fault; gate held LOW");
                 } else if (_state == BrewState::FAULT) {
-                    if (!g_pressure.isOpenWire() && !g_pressure.isOverRange() &&
+                    if (!g_pressure.isCommFault() && !g_pressure.isOpenWire() && !g_pressure.isOverRange() &&
+                        g_pressure.lastBar() < g_config.safetyPressureBar() && !g_psm.acPowerPresent()) {
+                        // Brief AC absence (< SB_AC_LOSS_STOP_MS): wait for sustained AC absence.
+                        g_psm.forceGateOff();
+                        SB_LOGW("CLEAR_FAULTS waiting for sustained AC release");
+                    } else if (!g_pressure.isCommFault() && !g_pressure.isOpenWire() && !g_pressure.isOverRange() &&
                         g_pressure.lastBar() < g_config.safetyPressureBar()) {
                         SB_LOGW("Operator clearing FAULT while AC present; releasing gate hold");
                         _shotStopMs = 0;
                         _idleAcActive = false;
                         _idleAcSinceMs = 0;
                         enterState(BrewState::IDLE, "faults cleared by operator");
+                        SB_LOGI("Faults cleared");
                     } else {
                         g_psm.forceGateOff();
                         SB_LOGW("CLEAR_FAULTS refused state transition: fault condition still active");
                     }
+                } else {
+                    SB_LOGI("Faults cleared");
                 }
-                SB_LOGI("Faults cleared");
+                break;
+            }
+
+            case CmdType::ARM: {
+                if (_otaMaintOwned || g_ota.isBusy()) {
+                    SB_LOGW("ARM refused: OTA maintenance active");
+                    break;
+                }
+                // Refuse ordinary ARM during active operations so console/API ARM can never
+                // force the gate off or cancel an in-flight button pulse mid-brew/flush/stop.
+                if (_state != BrewState::IDLE && _state != BrewState::FAULT) {
+                    SB_LOGW("ARM refused: machine active (%s)", brewStateName(_state));
+                    break;
+                }
+                if (g_psm.isArmed() && g_button.isArmed()) {
+                    SB_LOGI("ARM ignored: power stage and virtual button already armed (state=%s)",
+                            brewStateName(_state));
+                    break;
+                }
+                if (!g_psm.isArmed()) {
+                    g_psm.arm(/*startInhibited=*/true);
+                }
+                if (!g_button.isArmed()) {
+                    g_button.begin();
+                }
+                const bool safeToRelease = (_state == BrewState::IDLE) && !_simMode &&
+                                           !_passthroughHold && !_failedStopHold &&
+                                           ((_faults.load(std::memory_order_acquire) & FAULT_TOPOLOGY) == 0);
+                if (safeToRelease) {
+                    g_psm.releaseGate();
+                    if (!g_pid.isManual()) g_psm.setMode(PsmMode::PASSIVE);
+                    SB_LOGI("Core 1 armed power stage and released gate (IDLE, no safety holds)");
+                } else {
+                    g_psm.forceGateOff();
+                    SB_LOGW("Core 1 armed power stage with gate inhibited (state=%s holds=%d/%d)",
+                            brewStateName(_state), _passthroughHold ? 1 : 0, _failedStopHold ? 1 : 0);
+                }
                 break;
             }
         }
@@ -1201,11 +1697,73 @@ void BrewController::tick(uint32_t nowMs) {
     // rest of the tick, and every `now - stamp` wraps to ~4.29e9 and reads as "timed out".
     const uint32_t now = nowMs;
     _nowMs = now;
+    _tickScaleSnapValid = false;
     _historyDecimate++;
     float dt = (float)(now - _lastTickMs) * 0.001f;
     _lastTickMs = now;
     if (dt <= 0.0f) dt = g_config.cfg().loopDt;
     if (dt > 0.25f)  dt = 0.25f;
+
+    // 0. Serialized OTA maintenance ownership transitions (Core 1 is sole owner of arm/disarm and
+    //    physical actuation; process these BEFORE draining commands so START/FLUSH/ARM cannot race).
+    if (_otaReleasePending.load(std::memory_order_acquire)) {
+        _otaMaintOwned = false;
+        if (_otaReleaseRearm.load(std::memory_order_acquire)) {
+            g_psm.arm(/*startInhibited=*/true);
+            g_button.begin();
+        }
+        const bool safeToRelease = (_state == BrewState::IDLE) && !_simMode &&
+                                   !_passthroughHold && !_failedStopHold &&
+                                   ((_faults.load(std::memory_order_acquire) & FAULT_TOPOLOGY) == 0);
+        if (safeToRelease) {
+            g_psm.releaseGate();
+            if (!g_pid.isManual()) g_psm.setMode(PsmMode::PASSIVE);
+            SB_LOGI("Core 1 released OTA maintenance and authorized gate (IDLE, no safety holds)");
+        } else {
+            g_psm.forceGateOff();
+            SB_LOGW("Core 1 released OTA maintenance with gate inhibited (state=%s holds=%d/%d)",
+                    brewStateName(_state), _passthroughHold ? 1 : 0, _failedStopHold ? 1 : 0);
+        }
+        _otaReleasePending.store(false, std::memory_order_release);
+    }
+    {
+        uint8_t req = 1U;
+        if (_otaMaintReq.compare_exchange_strong(req, 4U, std::memory_order_acq_rel)) {
+            const bool acActive = g_psm.isArmed() && g_psm.acPowerPresent();
+            const bool eligible = (_state == BrewState::IDLE) && !acActive &&
+                                  !g_pressure.isCalibrating() &&
+                                  !g_button.busy() && !g_button.pending();
+            if (eligible) {
+                _otaMaintOwned = true;
+                if (_simMode.load(std::memory_order_acquire)) {
+                    _simMode.store(false, std::memory_order_release);
+                    _simWeightOverride.store(false, std::memory_order_release);
+                    _simWeightG = 0.0f;
+                    _simPressOverride = false;
+                    _simPressBar = 0.0f;
+                    g_pressure.setSimulator(false);
+                }
+                g_psm.disarm();
+                g_button.disarm();
+                g_psm.setDutyPct(0.0f);
+                digitalWrite(PIN_PSM_GATE, LOW);
+                digitalWrite(PIN_BTN_TRIG, LOW);
+                _otaMaintReq.store(2U, std::memory_order_release);
+            } else {
+                _otaMaintReq.store(3U, std::memory_order_release);
+            }
+        }
+    }
+
+    // 0b. Commit staged pressure configuration updates and zero-pressure calibrations exclusively
+    //     on Core 1 while IDLE, clear of AC, SIM, and OTA - strictly BEFORE processCommands()
+    //     (START/FLUSH admission) and pressure sampling so live calibration never races a brew.
+    {
+        const bool allowPressureCommit = (_state == BrewState::IDLE) && !_simMode &&
+                                         !g_psm.acPowerPresent() && !_otaMaintOwned && !g_ota.isBusy();
+        g_pressure.commitPendingConfigUpdate(allowPressureCommit);
+        g_pressure.commitPendingZeroCal(allowPressureCommit);
+    }
 
     // 1. Drain commands from other tasks (on this tick's clock - see above)
     processCommands(now);
@@ -1244,12 +1802,19 @@ void BrewController::tick(uint32_t nowMs) {
     float pCtl = p;
     if (_pBlankActive) {
         if (_state == BrewState::BREWING) {
-            if (_pBlankStartMs == 0) _pBlankStartMs = now;
-            if (p < SB_PBLANK_RELEASE_BAR || (now - _pBlankStartMs) >= SB_PBLANK_MAX_MS) {
+            if (_pBlankStartMs == 0) {
+                _pBlankStartMs = now;
+                _pBlankMinBar  = p;
+            }
+            if (p < _pBlankMinBar) _pBlankMinBar = p;
+            const uint32_t blankElapsed = now - _pBlankStartMs;
+            const bool risingAfterVent = (blankElapsed >= SB_PBLANK_MIN_VENT_MS) &&
+                                         (p > _pBlankMinBar + 0.2f);
+            if (p < SB_PBLANK_RELEASE_BAR || risingAfterVent || blankElapsed >= SB_PBLANK_MAX_MS) {
                 _pBlankActive = false;
                 _flowRate.reset(p);   // no rate step from the 0 bar the loop was fed
                 SB_LOGI("[BREW] Startup pressure blanking ended after %lu ms (%.2f bar)",
-                        (unsigned long)(now - _pBlankStartMs), p);
+                        (unsigned long)blankElapsed, p);
             }
         } else if (_state == BrewState::IDLE) {
             _pBlankActive = false;
@@ -1260,49 +1825,87 @@ void BrewController::tick(uint32_t nowMs) {
     // count. The safety checks below keep using the raw p.
     if (pCtl > _peakBar) _peakBar = pCtl;
 
-    const float weightG = _simMode ? _simW : (_simWeightOverride ? _simWeightG : g_scale.grams());
-    const bool  lockout = (now - _shotStartMs) < ((uint32_t)g_config.cfg().scaleLockoutSec * 1000UL) ||
-                          (now - _shotStartMs) < ((uint32_t)g_config.cfg().preInfusionProtectSec * 1000UL);
+    const bool  lockout = (uint32_t)(now - _shotStartMs) < ((uint32_t)g_config.cfg().scaleLockoutSec * 1000UL) ||
+                          (uint32_t)(now - _shotStartMs) < ((uint32_t)g_config.cfg().preInfusionProtectSec * 1000UL);
 
-    // A scale reading that falls back during a shot or its tail is logged (at most 5 per shot, one
-    // per second), so a weight that "went backwards" on a screen can be traced to the scale or to
-    // the display.
-    if (!_flushingSession && !_simMode &&
-        (_state == BrewState::BREWING || _state == BrewState::STOPPING || _settle.active())) {
-        if (weightG > _wMaxSeen) {
-            _wMaxSeen = weightG;
-        } else if (weightG < _wMaxSeen - 0.3f && _wDropLogs < 5 && (now - _wDropLogMs) >= 1000) {
-            _wDropLogMs = now;
-            ++_wDropLogs;
-            SB_LOGW("[SCALE] weight %.1f g is %.1f g below this shot's highest reading (%.1f g), %.1f s into the shot",
-                    weightG, _wMaxSeen - weightG, _wMaxSeen,
-                    (now >= _shotStartMs) ? (float)(now - _shotStartMs) * 0.001f : 0.0f);
-        }
-    }
     // 3b. Scale link upkeep + predictive-cutoff evaluation (skipped during grouphead flush).
+    // Returns ONE coherent ScaleSnapshot captured inside the same _readingsMux section as
+    // predictive cutoff so cutoff, profile evaluation, fault reporting, settling and telemetry
+    // all operate on the exact same measurement.
     _stageUs[3] = micros();   // pressure sampled
+    ScaleSnapshot scaleSnap;
     if (!_flushingSession) {
         const bool scaleBrewing = (_state == BrewState::BREWING);
         // While the post-shot weight is settling the last of the coffee is still arriving, so the
         // scale service keeps the weight flow alive through the tail.
         const bool scaleTail = _settle.active();
-        g_scale.tick(now, g_profile.profile().targetWeightG, scaleBrewing, scaleBrewing && lockout,
-                     scaleTail);
+        scaleSnap = g_scale.tick(now, g_profile.profile().targetWeightG, scaleBrewing,
+                                 scaleBrewing && lockout, scaleTail);
+    } else {
+        scaleSnap = g_scale.snapshot(now);
+    }
+    _tickScaleSnap      = scaleSnap;
+    _tickScaleSnapValid = true;
+
+    // Diagnostic weight override is isolated strictly to controller simulation mode (_simMode) so
+    // it can never fabricate scale freshness during physical brewing.
+    const bool  simWOver    = _simWeightOverride.load(std::memory_order_relaxed);
+    const bool  scaleFresh  = _simMode ? true : scaleSnap.fresh;
+    const float weightG     = _simMode ? (simWOver ? _simWeightG : _simW)
+                                       : (scaleSnap.valid ? scaleSnap.grams : 0.0f);
+    const float scaleFlowGs = _simMode ? _simWf : (scaleSnap.fresh ? scaleSnap.flowGs : 0.0f);
+
+    // A scale reading that falls back during a shot or its tail is logged (at most 5 per shot, one
+    // per second), so a weight that "went backwards" on a screen can be traced to the scale or to
+    // the display.
+    if (!_flushingSession && !_simMode && scaleSnap.valid &&
+        (_state == BrewState::BREWING || _state == BrewState::STOPPING || _settle.active())) {
+        if (weightG > _wMaxSeen) {
+            _wMaxSeen = weightG;
+        } else if (weightG < _wMaxSeen - 0.3f && _wDropLogs < 5 && (uint32_t)(now - _wDropLogMs) >= 1000) {
+            _wDropLogMs = now;
+            ++_wDropLogs;
+            SB_LOGW("[SCALE] weight %.1f g is %.1f g below this shot's highest reading (%.1f g), %.1f s into the shot",
+                    weightG, _wMaxSeen - weightG, _wMaxSeen,
+                    ((int32_t)(now - _shotStartMs) >= 0) ? (float)(now - _shotStartMs) * 0.001f : 0.0f);
+        }
+    }
+
+    if (!_flushingSession) {
+        const bool scaleBrewing = (_state == BrewState::BREWING);
+        if (scaleBrewing && !_simMode && scaleSnap.fresh) {
+            _shotHadScale = true;
+        }
+
+        // Flag FAULT_SCALE_STALE if a scale that participated in this brew goes stale (>2s) OR
+        // disconnects mid-brew.
+        const bool scaleDropped   = (scaleSnap.state != ScaleState::CONNECTED &&
+                                     scaleSnap.state != ScaleState::STALE);
+        const bool scaleStaleLong = (scaleSnap.state == ScaleState::STALE &&
+                                     scaleSnap.linkAgeMs > 2000);
+        if (scaleBrewing && !_simMode && _shotHadScale && (scaleDropped || scaleStaleLong)) {
+            setFault(FAULT_SCALE_STALE, scaleDropped
+                     ? "scale disconnected during brew"
+                     : "scale readings stale (>2s) during brew");
+        } else if ((_faults.load(std::memory_order_acquire) & FAULT_SCALE_STALE) &&
+                   (!scaleBrewing || scaleSnap.fresh)) {
+            _faults.fetch_and(~FAULT_SCALE_STALE, std::memory_order_acq_rel);
+        }
 
         // 3c. Post-shot weight settling. The window outlives the stop, so this runs in every state:
         // it is what lets the client show the real yield in the cup instead of the cutoff value.
-        serviceWeightSettle(now, weightG);
+        serviceWeightSettle(now, scaleSnap);
 
         // 3d. Post-shot tail capture.
         if (_settle.active() && (_historyDecimate % 10 == 0) && _shotStartMs > 0) {
             ShotSample s;
-            s.tMs        = (now > _shotStartMs) ? (now - _shotStartMs) : 0;
+            s.tMs        = ((int32_t)(now - _shotStartMs) > 0) ? (now - _shotStartMs) : 0;
             s.pBar       = _tailHoldPBar;
             s.pTarget    = 0.0f;
             s.flowVirt   = _tailHoldFlowVirt;
             s.psmPct     = 0;
             s.weightG    = weightG;
-            s.flowWeight = g_scale.flowGs();
+            s.flowWeight = scaleFlowGs;
             s.phaseIdx   = g_profile.phaseIndex();
             g_history.addTailSample(s);
         }
@@ -1314,22 +1917,53 @@ void BrewController::tick(uint32_t nowMs) {
         finalizeShotSave();
     }
 
+    const bool acKnown   = g_psm.acObservationValid();
     const bool acPresent = g_psm.acPowerPresent();
-    // How long the mains has been missing without a break. A single 35 ms zero-cross gap is not
-    // the machine releasing its button: a switching pump on the same feed, or the machine's own
-    // pump control, can drop a few half-cycles mid-shot (seen on hardware: one gap ended a
-    // shot 4 s in). The gate is already off while the pulses are missing (hal_psm), so waiting
-    // costs nothing in safety; only a gap that lasts SB_AC_LOSS_STOP_MS ends the shot.
-    if (acPresent) {
-        _acLostSinceMs = 0;
-    } else if (_acLostSinceMs == 0) {
-        _acLostSinceMs = now ? now : 1;
+    // How long the mains has been OBSERVED missing without a break. While ZC monitoring is
+    // unavailable (disarmed or inside the post-arm observation window), AC state is UNKNOWN and
+    // must never accumulate apparent absence toward releasing a safety hold.
+    if (!acKnown || acPresent) {
+        _acLostSinceValid = false;
+        _acLostSinceMs    = 0;
+    } else if (!_acLostSinceValid) {
+        _acLostSinceValid = true;
+        _acLostSinceMs    = now;
     }
-    const bool acLostForGood = !acPresent && (now - _acLostSinceMs) >= SB_AC_LOSS_STOP_MS;
+    const bool acLostForGood = acKnown && !acPresent && _acLostSinceValid &&
+                               (uint32_t)(now - _acLostSinceMs) >= SB_AC_LOSS_STOP_MS;
     const bool owned = (_state == BrewState::BREWING || _state == BrewState::STARTING ||
                         _state == BrewState::FLUSHING);
+    const bool stopping = (_state == BrewState::STOPPING);
+    const bool machineOwned = (_state == BrewState::IDLE || _state == BrewState::PREPARING ||
+                               _state == BrewState::FAULT);
     const bool brewOwned = (_state == BrewState::BREWING ||
                             (_state == BrewState::STARTING && !_flushingSession));
+
+    // Real mains AC always takes priority over software simulation (in ANY simulated state) so
+    // physical boiler autofill or manual brewing can never be starved by a simulated session.
+    if (_simMode && acPresent) {
+        SB_LOGW("Real mains AC detected while SIM mode active in %s - aborting simulation to restore passthrough",
+                brewStateName(_state));
+        g_profile.stop();
+        g_pid.clearManual();
+        g_pid.reset(0.0f);
+        _flushingSession = false;
+        _flushPending = false;
+        _simMode.store(false, std::memory_order_release);
+        _simWeightOverride.store(false, std::memory_order_release);
+        _simWeightG = 0.0f;
+        _simPressOverride = false;
+        _simPressBar = 0.0f;
+        g_pressure.setSimulator(false);
+        _simLastActivityMs = 0;
+        _simP = _simF = _simW = _simWf = _simV = 0.0f;
+        if (_state != BrewState::IDLE) {
+            enterState(BrewState::IDLE, "real mains AC detected during simulation");
+        } else if (!_otaMaintOwned && !_passthroughHold && !_failedStopHold) {
+            g_psm.releaseGate();
+            if (!g_pid.isManual()) g_psm.setMode(PsmMode::PASSIVE);
+        }
+    }
 
     // 4. Interlock safety evaluations
     _stageUs[4] = micros();   // scale serviced
@@ -1337,45 +1971,56 @@ void BrewController::tick(uint32_t nowMs) {
     const float safety = g_config.safetyPressureBar();
     if (p >= safety) {
         if (_overPressureSinceMs == 0) _overPressureSinceMs = now;
-        if (now - _overPressureSinceMs > 150) {
-            if (!(_faults & FAULT_OVER_PRESSURE)) {
+        if ((uint32_t)(now - _overPressureSinceMs) > 150) {
+            // Evaluate trip action continuously (not gated on the fault bit) so an overpressure
+            // that existed before AC appeared still engages the passthrough hold as soon as AC arrives.
+            if (owned) {
+                enterStopNow(now, "over-pressure cut-off", FAULT_OVER_PRESSURE, "sustained over-pressure");
+            } else if (stopping) {
+                // Keep gate inhibited and preserve active STOPPING lifecycle (stop ack / retry / shot freeze).
+                g_psm.forceGateOff();
                 setFault(FAULT_OVER_PRESSURE, "sustained over-pressure");
-                if (owned) {
-                    g_psm.forceGateOff();
-                    requestStop("over-pressure cut-off");
-                } else if (acPresent) {
-                    engagePassthroughHold(FAULT_OVER_PRESSURE,
-                                          "sustained over-pressure during machine-driven pump");
-                }
+            } else if (machineOwned && acPresent) {
+                engagePassthroughHold(FAULT_OVER_PRESSURE,
+                                      "sustained over-pressure during machine-driven pump");
+            } else {
+                setFault(FAULT_OVER_PRESSURE, "sustained over-pressure");
             }
         }
     } else {
         _overPressureSinceMs = 0;
-        if (_faults & FAULT_OVER_PRESSURE) {
-            _faults &= ~FAULT_OVER_PRESSURE;
+        if (_faults.load(std::memory_order_acquire) & FAULT_OVER_PRESSURE) {
+            _faults.fetch_and(~FAULT_OVER_PRESSURE, std::memory_order_acq_rel);
             SB_LOGI("Pressure normal: FAULT_OVER_PRESSURE cleared");
         }
     }
 
-    const bool openWire = g_pressure.isOpenWire();
+    const bool commFault = g_pressure.isCommFault();
+    const bool openWire  = g_pressure.isOpenWire();
 
-    if (brewOwned && openWire) {
+    if (brewOwned && commFault) {
+        // ADS1115 I2C dropout already debounced in hal_pressure (~80 ms); cut pump before logging.
+        _sensorFaultFromComm = true;
+        enterStopNow(now, "ADS1115 I2C dropout cut-off",
+                     FAULT_SENSOR_OPEN, "ADS1115 I2C communication lost");
+        _sensorOpenWarnActive = false;
+        _openWireClearMs = 0;
+    } else if (brewOwned && openWire) {
         // The ESP32 owns the pump: an open-wire sensor means we would be flying blind, so this cuts
         // the water and stops the shot.
         if (_sensorOpenSinceMs == 0) _sensorOpenSinceMs = now;
-        if (now - _sensorOpenSinceMs > 200) {
-            if (!(_faults & FAULT_SENSOR_OPEN)) {
-                setFault(FAULT_SENSOR_OPEN, "transducer open-wire detected");
-                g_psm.forceGateOff();
-                requestStop("sensor open-wire cut-off");
-            }
+        if ((uint32_t)(now - _sensorOpenSinceMs) > 200) {
+            _sensorFaultFromComm = false;
+            enterStopNow(now, "sensor open-wire cut-off",
+                         FAULT_SENSOR_OPEN, "transducer open-wire detected");
         }
         _sensorOpenWarnActive = false;
         _openWireClearMs = 0;
-    } else if (!openWire) {
+    } else if (!commFault && !openWire) {
         _sensorOpenSinceMs = 0;
-        if (_faults & FAULT_SENSOR_OPEN) {
-            _faults &= ~FAULT_SENSOR_OPEN;
+        _sensorFaultFromComm = false;
+        if (_faults.load(std::memory_order_acquire) & FAULT_SENSOR_OPEN) {
+            _faults.fetch_and(~FAULT_SENSOR_OPEN, std::memory_order_acq_rel);
             SB_LOGI("Transducer signal detected: FAULT_SENSOR_OPEN cleared");
         }
         // Only clear the notice once the signal has been good for a moment. One good sample is not
@@ -1384,7 +2029,7 @@ void BrewController::tick(uint32_t nowMs) {
         if (_sensorOpenWarnActive || _openWireWarnFired) {
             if (_openWireClearMs == 0) {
                 _openWireClearMs = now;
-            } else if (now - _openWireClearMs >= OPEN_WIRE_CLEAR_MS) {
+            } else if ((uint32_t)(now - _openWireClearMs) >= OPEN_WIRE_CLEAR_MS) {
                 _sensorOpenWarnActive = false;
                 _openWireWarnFired = false;
                 _openWireClearMs = 0;
@@ -1392,12 +2037,21 @@ void BrewController::tick(uint32_t nowMs) {
             }
         }
     } else {
+        // Outside controller-owned brew (!brewOwned): only auto-clear FAULT_SENSOR_OPEN here if it
+        // was tripped by an ADS1115 I2C communication dropout that has since recovered. Preserve
+        // genuine electrical open-wire faults while the transducer remains disconnected.
+        if (_sensorFaultFromComm && !commFault && _state != BrewState::FAULT &&
+            (_faults.load(std::memory_order_acquire) & FAULT_SENSOR_OPEN)) {
+            _sensorFaultFromComm = false;
+            _faults.fetch_and(~FAULT_SENSOR_OPEN, std::memory_order_acq_rel);
+            SB_LOGI("ADS1115 comm recovered outside brew: FAULT_SENSOR_OPEN cleared");
+        }
         // Passthrough: no transducer fitted is a valid configuration, not a fault. Warn once and then
         // at most once a minute, but never cut the machine's own pump.
         _sensorOpenSinceMs = 0;
         _openWireClearMs = 0;
         _sensorOpenWarnActive = true;
-        if (!_openWireWarnFired || (now - _lastOpenWireWarnMs >= OPEN_WIRE_WARN_INTERVAL_MS)) {
+        if (!_openWireWarnFired || (uint32_t)(now - _lastOpenWireWarnMs) >= OPEN_WIRE_WARN_INTERVAL_MS) {
             _openWireWarnFired = true;
             _lastOpenWireWarnMs = now;
             SB_LOGW("No transducer signal (%.0f mV at the divider: sensor unpowered, unwired or "
@@ -1409,24 +2063,27 @@ void BrewController::tick(uint32_t nowMs) {
     // Over-range is only interesting while the pump can actually be running: either the ESP32 owns
     // it, or the machine is driving it (passthrough). In neither case should an idle, unpowered
     // sensor raise a fault.
-    if (g_pressure.isOverRange() && (owned || acPresent)) {
+    if (g_pressure.isOverRange() && (owned || stopping || acPresent)) {
         if (_overRangeSinceMs == 0) _overRangeSinceMs = now;
-        if (now - _overRangeSinceMs > 200) {
-            if (!(_faults & FAULT_SENSOR_OVERRANGE)) {
+        if ((uint32_t)(now - _overRangeSinceMs) > 200) {
+            if (owned) {
+                enterStopNow(now, "sensor over-range cut-off",
+                             FAULT_SENSOR_OVERRANGE, "transducer voltage saturated / shorted (>3.05V)");
+            } else if (stopping) {
+                // Keep gate inhibited without interrupting STOPPING shot-completion lifecycle.
+                g_psm.forceGateOff();
                 setFault(FAULT_SENSOR_OVERRANGE, "transducer voltage saturated / shorted (>3.05V)");
-                if (owned) {
-                    g_psm.forceGateOff();
-                    requestStop("sensor over-range cut-off");
-                } else if (acPresent) {
-                    engagePassthroughHold(FAULT_SENSOR_OVERRANGE,
-                                          "sensor saturated / shorted during machine-driven pump");
-                }
+            } else if (machineOwned && acPresent) {
+                engagePassthroughHold(FAULT_SENSOR_OVERRANGE,
+                                      "sensor saturated / shorted during machine-driven pump");
+            } else {
+                setFault(FAULT_SENSOR_OVERRANGE, "transducer voltage saturated / shorted (>3.05V)");
             }
         }
     } else if (!g_pressure.isOverRange()) {
         _overRangeSinceMs = 0;
-        if (_faults & FAULT_SENSOR_OVERRANGE) {
-            _faults &= ~FAULT_SENSOR_OVERRANGE;
+        if (_faults.load(std::memory_order_acquire) & FAULT_SENSOR_OVERRANGE) {
+            _faults.fetch_and(~FAULT_SENSOR_OVERRANGE, std::memory_order_acq_rel);
             SB_LOGI("Sensor voltage normal: FAULT_SENSOR_OVERRANGE cleared");
         }
     } else {
@@ -1471,7 +2128,24 @@ void BrewController::tick(uint32_t nowMs) {
     switch (_state) {
         case BrewState::IDLE:
             if (_simMode) {
-                _simP  = 0.0f;
+                if (_simLastActivityMs == 0) _simLastActivityMs = now;
+                if ((uint32_t)(now - _simLastActivityMs) >= SIM_INACTIVITY_TIMEOUT_MS) {
+                    SB_LOGW("SIM mode idle for %lu s - auto-exiting to restore normal passthrough",
+                            (unsigned long)(SIM_INACTIVITY_TIMEOUT_MS / 1000UL));
+                    _simMode.store(false, std::memory_order_release);
+                    _simWeightOverride.store(false, std::memory_order_release);
+                    _simWeightG = 0.0f;
+                    _simPressOverride = false;
+                    _simPressBar = 0.0f;
+                    g_pressure.setSimulator(false);
+                    _simLastActivityMs = 0;
+                    if (!_otaMaintOwned && !_passthroughHold && !_failedStopHold) {
+                        g_psm.releaseGate();
+                        if (!g_pid.isManual()) g_psm.setMode(PsmMode::PASSIVE);
+                    }
+                    break;
+                }
+                _simP  = _simPressOverride ? _simPressBar : 0.0f;
                 _simF  = 0.0f;
                 _simW  = 0.0f;
                 _simWf = 0.0f;
@@ -1511,20 +2185,20 @@ void BrewController::tick(uint32_t nowMs) {
                 // B3: Passive shot observation (R2-05: decimated to 10 Hz so 900 samples = 90 s)
                 if (g_history.captureActive() && (_historyDecimate % 10 == 0)) {
                     ShotSample s;
-                    s.tMs        = (now > _idleStartMs) ? (now - _idleStartMs) : 0;
+                    s.tMs        = ((int32_t)(now - _idleStartMs) > 0) ? (now - _idleStartMs) : 0;
                     s.pBar       = p;
                     s.pTarget    = 0.0f;
                     s.flowVirt   = 0.0f;
                     s.psmPct     = 100;
                     s.weightG    = weightG;
-                    s.flowWeight = g_scale.flowGs();
+                    s.flowWeight = scaleFlowGs;
                     s.phaseIdx   = 0;
                     g_history.addSample(s);
                 }
             } else {
                 if (_idleAcActive) {
                     _idleAcActive = false;
-                    const uint32_t durMs = (now > _idleStartMs) ? (now - _idleStartMs) : 0;
+                    const uint32_t durMs = ((int32_t)(now - _idleStartMs) > 0) ? (now - _idleStartMs) : 0;
                     SB_LOGI("Mains AC dropped in IDLE: boiler fill / manual pump complete (dur=%lums)", (unsigned long)durMs);
                     if (durMs >= 5000 && _eventQueue) {
                         _shotCount++;
@@ -1574,12 +2248,13 @@ void BrewController::tick(uint32_t nowMs) {
 
         case BrewState::FLUSHING: {
             if (_simMode) {
+                _simLastActivityMs = now;
                 g_psm.forceGateOff();
-                _simP = 9.0f;
+                _simP = _simPressOverride ? _simPressBar : 9.0f;
                 _simF = 5.5f;
-                if (now >= _flushUntilMs && !_flushStopRequested) {
+                if ((int32_t)(now - _flushUntilMs) >= 0 && !_flushStopRequested) {
                     _flushStopRequested = true;
-                    requestStop("flush complete");
+                    enterStopNow(now, "flush complete");
                 }
                 break;
             }
@@ -1588,7 +2263,7 @@ void BrewController::tick(uint32_t nowMs) {
             g_psm.setDutyPct(_flushDutyPct);
 
             // The machine released the pump on its own (its own timeout or the brew switch).
-            if (acLostForGood && (now - _flushStartMs) > 500) {
+            if (acLostForGood && (uint32_t)(now - _flushStartMs) > 500) {
                 g_psm.forceGateOff();
                 _shotStopMs = now;
                 _stopPulseRetried = false;
@@ -1596,26 +2271,28 @@ void BrewController::tick(uint32_t nowMs) {
                 break;
             }
 
-            if (now >= _flushUntilMs && !_flushStopRequested) {
+            if ((int32_t)(now - _flushUntilMs) >= 0 && !_flushStopRequested) {
                 _flushStopRequested = true;   // ask once, not every tick
                 SB_LOGI("Flush complete (%u ms) - stopping.", (unsigned)_flushDurationMs);
-                requestStop("flush complete");
+                enterStopNow(now, "flush complete");
             }
             break;
         }
 
         case BrewState::BREWING: {
             if (_simMode) {
+                _simLastActivityMs = now;
                 g_psm.forceGateOff();
 
                 // Absolute maximum brew time limit (120 s)
-                if (now - _shotStartMs > 120000UL) {
-                    requestStop("max brew time limit");
+                if ((uint32_t)(now - _shotStartMs) > 120000UL) {
+                    enterStopNow(now, "max brew time limit");
                     break;
                 }
 
                 // Target setpoint from profile engine (in simulation mode, pass isSimulation = true)
-                const float target = g_profile.tick(_simP, _simW, _simF, now, true);
+                const float simWeight = simWOver ? _simWeightG : _simW;
+                const float target = g_profile.tick(_simP, simWeight, _simF, now, true);
                 const Phase& curPhase = g_profile.currentPhase();
 
                 float targetP = 0.0f;
@@ -1641,9 +2318,13 @@ void BrewController::tick(uint32_t nowMs) {
                     targetP = 0.0f;
                 }
 
-                // First-order pressure lag (tau ~ 0.12s at 100 Hz)
-                _simP += (targetP - _simP) * 0.08f;
-                if (_simP < 0.01f) _simP = 0.0f;
+                if (_simPressOverride) {
+                    _simP = _simPressBar;
+                } else {
+                    // First-order pressure lag (tau ~ 0.12s at 100 Hz)
+                    _simP += (targetP - _simP) * 0.08f;
+                    if (_simP < 0.01f) _simP = 0.0f;
+                }
                 if (_simP > _peakBar) _peakBar = _simP;
 
                 // 3. Torricelli / Darcy's Law Approximation: Q = sqrt(P / R)
@@ -1674,27 +2355,28 @@ void BrewController::tick(uint32_t nowMs) {
                 _simW += _simWf * dt;
 
                 // Gravimetric cutoff
+                const float simYieldNow = simWOver ? _simWeightG : _simW;
                 float targetWeight = g_profile.profile().targetWeightG;
-                if (targetWeight > 0.0f && _simW >= targetWeight) {
-                    requestStop("weight target reached");
+                if (targetWeight > 0.0f && simYieldNow >= targetWeight) {
+                    enterStopNow(now, "weight target reached");
                     break;
                 }
 
                 // Profile complete
                 if (!g_profile.running() && g_profile.finished()) {
-                    requestStop("profile complete");
+                    enterStopNow(now, "profile complete");
                     break;
                 }
 
                 // Capture shot sample (decimated to 10 Hz)
                 if (g_history.captureActive() && (_historyDecimate % 10 == 0)) {
                     ShotSample s;
-                    s.tMs        = (now > _shotStartMs) ? (now - _shotStartMs) : 0;
+                    s.tMs        = ((int32_t)(now - _shotStartMs) > 0) ? (now - _shotStartMs) : 0;
                     s.pBar       = _simP;
                     s.pTarget    = target;
                     s.flowVirt   = _simF;
                     s.psmPct     = (_simP > 0.05f) ? 100 : 0;
-                    s.weightG    = _simW;
+                    s.weightG    = simYieldNow;
                     s.flowWeight = _simWf;
                     s.phaseIdx   = g_profile.phaseIndex();
                     g_history.addSample(s);
@@ -1702,17 +2384,17 @@ void BrewController::tick(uint32_t nowMs) {
                 break;
             }
 
-            // Absolute maximum brew time limit (120 s)
-            if (now - _shotStartMs > 120000UL) {
-                setFault(FAULT_MAX_TIME, "max brew time 120s exceeded");
-                requestStop("max brew time limit");
+            // Absolute maximum brew time limit (120 s): cut gate FIRST before fault logging/events.
+            if ((uint32_t)(now - _shotStartMs) > 120000UL) {
+                enterStopNow(now, "max brew time limit",
+                             FAULT_MAX_TIME, "max brew time 120s exceeded");
                 break;
             }
 
             // AC loss mid-shot: physical button switch released or machine auto-stopped
-            if (acLostForGood && (now - _shotStartMs) > 500) {
+            if (acLostForGood && (uint32_t)(now - _shotStartMs) > 500) {
                 SB_LOGI("Mains gone for %lu ms - the machine released the pump",
-                        (unsigned long)(now - _acLostSinceMs));
+                        (unsigned long)(uint32_t)(now - _acLostSinceMs));
                 g_psm.forceGateOff();
                 _shotStopMs = now;
                 _stopPulseRetried = false;
@@ -1721,13 +2403,12 @@ void BrewController::tick(uint32_t nowMs) {
             }
 
             // Calculate target and flow (normalized to ml/s; espresso density ~ 1.03 g/ml)
-            const float scaleFlowGs = g_scale.flowGs();
             const float cupFlowMlS  = scaleFlowGs / SB_ESPRESSO_DENSITY_G_PER_ML;
-            const float flowMlPerSec = (g_scale.connected() && scaleFlowGs > 0.001f)
+            const float flowMlPerSec = (scaleFresh && scaleFlowGs > 0.001f)
                                      ? cupFlowMlS
                                      : _filteredFlowVirt;
 
-            const float target = g_profile.tick(pCtl, weightG, flowMlPerSec, now);
+            const float target = g_profile.tick(pCtl, weightG, flowMlPerSec, now, false, scaleFresh);
             const Phase& curPhase = g_profile.currentPhase();
 
             float duty = 0.0f;
@@ -1776,7 +2457,7 @@ void BrewController::tick(uint32_t nowMs) {
             // (src/control/flow_calibration.h). The model flow is the pump-side flow without the
             // compliance correction - in a steady state the two are the same, and the gate below
             // only lets steady ticks through.
-            _flowCal.addTick(g_scale.connected() && !g_scale.stale() && !lockout && !g_pid.isManual(),
+            _flowCal.addTick(scaleFresh && !lockout && !g_pid.isManual(),
                              pCtl, _flowRate.filteredRate(),
                              g_pid.virtualFlow(pCtl, (float)g_psm.dutyPct()), cupFlowMlS);
 
@@ -1785,26 +2466,26 @@ void BrewController::tick(uint32_t nowMs) {
                 // Remembered so the drip that follows can be measured against the cutoff point
                 // and the lag learned from it (finalizeShotSave).
                 _stoppedByWeightCutoff = true;
-                requestStop("weight target reached");
+                enterStopNow(now, "weight target reached");
                 break;
             }
 
             // Profile complete
             if (!g_profile.running() && g_profile.finished()) {
-                requestStop("profile complete");
+                enterStopNow(now, "profile complete");
                 break;
             }
 
             // Capture shot sample (R2-05: decimated to 10 Hz so 900 samples = 90 s)
             if (g_history.captureActive() && (_historyDecimate % 10 == 0)) {
                 ShotSample s;
-                s.tMs        = (now > _shotStartMs) ? (now - _shotStartMs) : 0;
+                s.tMs        = ((int32_t)(now - _shotStartMs) > 0) ? (now - _shotStartMs) : 0;
                 s.pBar       = p;
                 s.pTarget    = target;
                 s.flowVirt   = _filteredFlowVirt;
                 s.psmPct     = (uint8_t)(g_psm.dutyPct() + 0.5f);
                 s.weightG    = weightG;
-                s.flowWeight = g_scale.flowGs();
+                s.flowWeight = scaleFlowGs;
                 s.phaseIdx   = g_profile.phaseIndex();
                 g_history.addSample(s);
             }
@@ -1814,6 +2495,7 @@ void BrewController::tick(uint32_t nowMs) {
         case BrewState::STOPPING:
             g_psm.forceGateOff();
             if (_simMode) {
+                _simLastActivityMs = now;
                 if (_flushingSession) {
                     _flushingSession = false;
                     _shotStopMs = _shotStartMs;
@@ -1821,24 +2503,26 @@ void BrewController::tick(uint32_t nowMs) {
                     break;
                 }
                 _shotCount++;
-                const uint32_t durMs = (_shotStopMs > _shotStartMs) ? (_shotStopMs - _shotStartMs) : 0;
+                const uint32_t durMs = ((int32_t)(_shotStopMs - _shotStartMs) > 0) ? (_shotStopMs - _shotStartMs) : 0;
                 g_profile.stop();
                 g_pid.reset(0.0f);
+                const float simFinalW = simWOver ? _simWeightG : _simW;
                 SB_LOGI("[STOP] %s - %.1f g in %.1f s (simulation, peak %.2f bar)",
-                        _stopReason, _simW, durMs / 1000.0f, _peakBar);
+                        _stopReason, simFinalW, durMs / 1000.0f, _peakBar);
                 // A simulated shot has no scale, so there is no post-shot tail to wait for.
                 g_history.freezeShot(durMs);
                 _shotPendingSave    = true;
                 _pendingShotDurMs   = durMs;
                 _pendingShotPeakBar = _peakBar;
-                _settledYieldG      = _simW;
+                _settledYieldG      = simFinalW;
                 finalizeShotSave();
                 enterState(BrewState::IDLE, "simulation shot complete");
                 break;
             }
 
-            // Machine vents 3-way valve and drops AC: safe to finalize shot and return to IDLE!
-            if (!acPresent) {
+            // Require sustained AC absence (SB_AC_LOSS_STOP_MS) before releasing the gate latch
+            // and returning to IDLE/PASSIVE, so a brief ZC dropout cannot restore pump passthrough.
+            if (acLostForGood) {
                 if (_flushingSession) {
                     _flushingSession = false;
                     _shotStopMs = _shotStartMs;
@@ -1847,7 +2531,7 @@ void BrewController::tick(uint32_t nowMs) {
                     break;
                 }
                 _shotCount++;
-                const uint32_t durMs = (_shotStopMs > _shotStartMs) ? (_shotStopMs - _shotStartMs) : 0;
+                const uint32_t durMs = ((int32_t)(_shotStopMs - _shotStartMs) > 0) ? (_shotStopMs - _shotStartMs) : 0;
                 g_profile.stop();
                 g_pid.reset(g_pressure.lastBar());
 
@@ -1873,13 +2557,14 @@ void BrewController::tick(uint32_t nowMs) {
                     finalizeShotSave();
                 }
                 enterState(BrewState::IDLE, "machine released pump power");
-            } else if (_stopRequestMs > 0 && (now - _stopRequestMs > 3000)) {
+            } else if (_stopRequestValid && (uint32_t)(now - _stopRequestMs) > 3000) {
                 // AC still active after 3s: retry virtual button pulse once
                 if (!_stopPulseRetried) {
                     _stopPulseRetried = true;
                     g_button.requestPulse(ButtonPurpose::STOP);
                     SB_LOGW("AC still active after 3s in STOPPING - retrying button pulse");
-                } else if (now - _stopRequestMs > 5000) {
+                } else if ((uint32_t)(now - _stopRequestMs) > 5000) {
+                    _failedStopHold = true;
                     setFault(FAULT_BTN_NO_ACK, "AC remained active after stop pulse");
                     enterState(BrewState::FAULT, "stop pulse not acknowledged");
                 }
@@ -1888,14 +2573,28 @@ void BrewController::tick(uint32_t nowMs) {
 
         case BrewState::FAULT:
             g_psm.forceGateOff();
-            if (!acPresent && (now - _stopRequestMs) > 1000) {
-                _shotStopMs = 0;
-                _stopRequestMs = 0;
-                if (!_passthroughHold) _faults = FAULT_NONE;
-                enterState(BrewState::IDLE, "fault cleared, machine idle");
+            {
+                const uint32_t holdMs = (_faults.load(std::memory_order_acquire) & FAULT_BTN_NO_ACK)
+                                      ? FAULT_BTN_HOLD_MS : FAULT_AUTO_CLEAR_MS;
+                if (acLostForGood && canReleaseSafetyHolds(now) &&
+                    (uint32_t)(now - _faultEnteredMs) >= holdMs) {
+                    _shotStopMs = 0;
+                    _stopRequestValid = false;
+                    _stopRequestMs = 0;
+                    _failedStopHold = false;
+                    if (!_passthroughHold) {
+                        _faults.store(FAULT_NONE, std::memory_order_release);
+                        _sensorFaultFromComm = false;
+                    }
+                    enterState(BrewState::IDLE, "fault cleared, machine idle");
+                }
             }
             break;
     }
+
+    // Publish control-task heartbeat AFTER pressure sampling, safety interlocks, and state-machine
+    // duty outputs have completed for this tick so a stalled control cycle cannot renew PROFILE drive.
+    g_psm.feedControlHeartbeat();
 
     // 6. Refresh Telemetry snapshot double-buffer (lock-free seqlock)
     _stageUs[6] = micros();   // state machine done
@@ -1904,7 +2603,7 @@ void BrewController::tick(uint32_t nowMs) {
                              (_state == BrewState::STARTING || _state == BrewState::FLUSHING || _state == BrewState::STOPPING);
     const bool shotRunning = !_flushingSession && (_state == BrewState::BREWING || _state == BrewState::STOPPING);
     const bool shotPending = !_flushingSession && (_state == BrewState::PREPARING || _state == BrewState::STARTING);
-    if (_state == BrewState::FLUSHING && _flushUntilMs > now) {
+    if (_state == BrewState::FLUSHING && (int32_t)(_flushUntilMs - now) > 0) {
         t.flushRemMs = _flushUntilMs - now;
     } else if (_flushingSession && _state == BrewState::STARTING) {
         t.flushRemMs = _flushDurationMs;
@@ -1913,9 +2612,9 @@ void BrewController::tick(uint32_t nowMs) {
     }
     if (flushActive) {
         t.tMs = t.flushRemMs;
-    } else if (shotRunning && _shotStartMs > 0 && now >= _shotStartMs) {
+    } else if (shotRunning && _shotStartMs > 0 && (int32_t)(now - _shotStartMs) >= 0) {
         t.tMs = now - _shotStartMs;
-    } else if (!shotPending && _shotStartMs > 0 && _shotStopMs > _shotStartMs) {
+    } else if (!shotPending && _shotStartMs > 0 && (int32_t)(_shotStopMs - _shotStartMs) > 0) {
         t.tMs = _shotStopMs - _shotStartMs;   // the frozen final duration of the last shot
     } else {
         t.tMs = 0;
@@ -1933,13 +2632,17 @@ void BrewController::tick(uint32_t nowMs) {
     t.pTarget    = g_profile.currentTarget();
     t.flowVirt   = _simMode ? _simF : _filteredFlowVirt;
     t.psmPct     = _simMode ? (_state == BrewState::BREWING && _simP > 0.05f ? 100 : 0) : (uint8_t)(g_psm.dutyPct() + 0.5f);
-    t.weightG    = _simMode ? _simW : weightG;
-    t.flowWeight = _simMode ? _simWf : g_scale.flowGs();
-    t.scaleConn  = _simMode ? true : g_scale.connected();
-    t.scaleBat   = _simMode ? 100 : g_scale.battery();
+    const float dispWeightG = _simMode ? (simWOver ? _simWeightG : _simW) : weightG;
+    t.weightG    = dispWeightG;
+    t.flowWeight = _simMode ? _simWf : scaleFlowGs;
+    t.scaleConn  = _simMode ? true : (scaleSnap.state == ScaleState::CONNECTED);
+    t.scaleBat   = _simMode ? 100 : scaleSnap.battery;
     t.acHz       = (uint8_t)g_psm.mainsHz();
     t.phasePct   = (uint8_t)(g_profile.phaseProgress() * 100.0f);
-    t.doseG      = (uint16_t)(_simMode ? (_simW * 10.0f) : (g_scale.grams() * 10.0f));
+    const float rawDoseX10 = dispWeightG * 10.0f;
+    t.doseG      = (rawDoseX10 > 0.0f) ? (uint16_t)(rawDoseX10 > 65535.0f ? 65535.0f : rawDoseX10) : 0;
+    t.faults     = _faults.load(std::memory_order_acquire);
+    t.weightSettling = _settle.active() && !_flushingSession;
     t.sensorOpenWarn = _sensorOpenWarnActive;
 
     // C-04: Odd/even seqlock with release barriers so readers never see a torn Telemetry struct
@@ -2047,25 +2750,75 @@ bool BrewController::handleJsonCommand(const char* json, String& response) {
     }
     if (strcmp(cmd, "USE") == 0 || strcmp(cmd, "LOAD_PROFILE") == 0) {
         const char* id = doc["id"] | "";
-        if (id[0] && loadProfile(id)) {
-            File idx = LittleFS.open("/profiles/index.tmp", "w");
-            if (idx) {
-                idx.printf("{\"active\":\"%s\"}", id);
-                idx.close();
-                if (!LittleFS.rename("/profiles/index.tmp", "/profiles/index.json")) {
-                    LittleFS.remove("/profiles/index.json");
-                    LittleFS.rename("/profiles/index.tmp", "/profiles/index.json");
+        const size_t idLen = strlen(id);
+        bool validId = (idLen > 0 && idLen <= 32);
+        for (size_t i = 0; validId && i < idLen; ++i) {
+            const char ch = id[i];
+            if (!isalnum((unsigned char)ch) && ch != '_' && ch != '-') validId = false;
+        }
+        if (!validId) {
+            response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"invalid profile id\"}";
+            return false;
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "/profiles/%s.json", id);
+        String body;
+        if (LittleFS.exists(path)) {
+            File pf = LittleFS.open(path, "r");
+            if (pf) {
+                const size_t fsize = pf.size();
+                if (fsize == 0 || fsize > 16384) {
+                    pf.close();
+                    response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"profile file invalid size\"}";
+                    return false;
                 }
+                body = pf.readString();
+                pf.close();
             }
+        } else {
+            const char* preset = ProfileEngine::getPresetJson(id);
+            if (preset) body = preset;
+        }
+        if (!body.length()) {
+            response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"profile not found\"}";
+            return false;
+        }
+        std::unique_ptr<Profile> checkP(new (std::nothrow) Profile{});
+        if (!checkP) {
+            response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"out of memory\"}";
+            return false;
+        }
+        char perr[64] = {0};
+        if (!g_profile.parseJson(body.c_str(), *checkP, perr, sizeof(perr))) {
+            response = String("{\"ok\":false,\"cmd\":\"USE\",\"err\":\"invalid profile: ") +
+                       (perr[0] ? perr : "parse failed") + "\"}";
+            return false;
+        }
+        // Core 1 activates the profile and emits EventType::PROFILE_ACTIVATED so Core 0 persists
+        // /profiles/index.json only after activation actually succeeds.
+        if (loadProfile(id)) {
             response = String("{\"ok\":true,\"cmd\":\"USE\",\"id\":\"") + id + "\"}";
             return true;
         } else {
-            response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"failed to load profile\"}";
+            response = "{\"ok\":false,\"cmd\":\"USE\",\"err\":\"failed to queue profile load\"}";
             return false;
         }
     }
     if (strcmp(cmd, "SIM") == 0) {
-        bool sim = doc["on"].as<bool>();
+        const bool sim = doc["on"].as<bool>();
+        if (g_ota.isBusy()) {
+            response = "{\"ok\":false,\"cmd\":\"SIM\",\"err\":\"OTA update in progress\"}";
+            return false;
+        }
+        if (_state != BrewState::IDLE) {
+            response = "{\"ok\":false,\"cmd\":\"SIM\",\"err\":\"cannot toggle sim while machine is active\"}";
+            return false;
+        }
+        if (sim && (_faults.load(std::memory_order_acquire) != FAULT_NONE ||
+                    g_psm.acPowerPresent() || g_pressure.isCalibrating())) {
+            response = "{\"ok\":false,\"cmd\":\"SIM\",\"err\":\"cannot enable sim while faulted, calibrating, or pumping\"}";
+            return false;
+        }
         setSimulationMode(sim);
         response = String("{\"ok\":true,\"cmd\":\"SIM\",\"sim\":") + (sim ? "true" : "false") + "}";
         return true;
