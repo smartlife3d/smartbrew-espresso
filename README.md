@@ -16,8 +16,9 @@ controller adds a TRIAC stage in the pump feed, a pressure transducer on the bre
 isolated relay across the brew button. That lets it press the button, then run the pump along a
 multi-phase pressure or flow profile and stop the shot on weight from a Bluetooth scale.
 
-[![A real shot on the web dashboard: pre-infusion at 3 bar, extraction at 9 bar, the weight climbing to the 36 g target and the shot stopping on weight. Click to open or download the MP4 video.](docs/images/brew-video-poster.jpg)](docs/video/brew-video.mp4)
-<sub>**A real shot, start to finish** (51 s MP4 video — click to open or download). Pre-infusion at 3 bar, extraction at
+https://github.com/user-attachments/assets/4e537619-b1ec-492a-8c5e-48a55caaf92f
+
+<sub>**A real shot, start to finish** (51 s). Pre-infusion at 3 bar, extraction at
 9 bar, then the Bluetooth scale stops the shot at the 36 g target. Cyan is the measured pressure,
 purple the weight in the cup, the dashed yellow line the flow the scale measures.</sub>
 
