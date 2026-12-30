@@ -29,14 +29,17 @@ static constexpr time_t kOtaMinValidEpoch = 1700000000;
 // The precompiled Arduino IDF is built with CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: every mbedTLS
 // buffer comes from internal RAM. A TLS session needs two ~16 KB record buffers plus the
 // handshake state, and with Wi-Fi, BLE and the web server running the largest free internal block
-// is ~31 KB, so the GitHub handshake failed with "SSL - Memory allocation failed". Large buffers
-// go to PSRAM instead (the S3 crypto DMA can reach it); small ones stay internal for speed.
+// is ~31 KB, so the GitHub handshake failed with "SSL - Memory allocation failed". Every mbedTLS
+// allocation goes to PSRAM instead, the same placement as IDF's CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+// (the S3 crypto peripherals work on PSRAM buffers). Small allocations used to stay internal for
+// speed, but the many sub-1 KB handshake objects (certificate chain, bignums, contexts) then took
+// internal RAM during every journal upload, on top of Wi-Fi, BLE and the web server. Internal RAM
+// is only the fallback when PSRAM is exhausted.
 // heap_caps_free() releases either kind, so buffers allocated before the switch are still safe.
 static void* tlsCalloc(size_t n, size_t size) {
     const size_t bytes = n * size;
     if (size && bytes / size != n) return nullptr;
-    void* p = nullptr;
-    if (bytes >= 1024) p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     return p;
 }

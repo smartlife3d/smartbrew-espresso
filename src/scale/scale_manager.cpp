@@ -45,6 +45,9 @@ const char* ScaleManager::stateName() const {
 
 namespace {
 ScaleManager* s_scaleInstance = nullptr;
+// Advertisers reported in the current scan (for the log; the scan keeps no result list).
+// Written only from the NimBLE host task, reset before the scan starts.
+volatile uint16_t s_scanSeen = 0;
 
 // How long to wait before trying another scale scan when the previous one found nothing.
 // Fast 3s retry when paired so rebooted or power-cycled scales reconnect quickly.
@@ -310,6 +313,11 @@ void ScaleManager::doStartScan(uint8_t seconds, bool discoveryOnly) {
     // 40 ms window every 160 ms (25% duty cycle) preserves Wi-Fi bandwidth for web & WebSocket
     scan->setInterval(160);
     scan->setWindow(40);
+    // Callbacks only, no stored result list. By default NimBLE keeps an NimBLEAdvertisedDevice for
+    // every advertiser until the scan ends; with the scale off that is 30+ small objects in
+    // internal RAM every scan cycle. onAdvertised() copies what it needs, so nothing reads the list.
+    scan->setMaxResults(0);
+    s_scanSeen = 0;
     // Results and the end of the scan arrive through the static callback object.
     scan->setScanCallbacks(&s_scaleCallbacks, /*wantDuplicates=*/false);
 
@@ -325,7 +333,8 @@ void ScaleManager::doStartScan(uint8_t seconds, bool discoveryOnly) {
 }
 
 void ScaleManager::scanCompleteCb(const NimBLEScanResults& results) {
-    SB_LOGI("Scale scan finished: %u device(s) seen.", results.getCount());
+    (void)results;  // empty: the scan runs with setMaxResults(0)
+    SB_LOGI("Scale scan finished: %u device(s) seen.", (unsigned)s_scanSeen);
     ScaleManager* m = s_scaleInstance;
     if (m) {
         m->_discovering = false;
@@ -1093,6 +1102,7 @@ void ScaleManager::serviceBle(uint32_t nowMs) {
 SbScaleScanCallbacks ScaleManager::s_scaleCallbacks{};
 
 void ScaleManager::scanResult(const NimBLEAdvertisedDevice* dev) {
+    ++s_scanSeen;
     if (s_scaleInstance) s_scaleInstance->onAdvertised(dev);
 }
 

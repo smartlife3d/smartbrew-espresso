@@ -29,6 +29,7 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <ESPmDNS.h>
 #include <memory>
 #include <new>
@@ -246,7 +247,7 @@ static String statusJson() {
     snprintf(b, sizeof(b),
         "{\"fw\":\"%s\",\"build\":\"%s\",\"hostname\":\"%s\",\"mcu_name\":\"%s\",\"chip\":\"%s\",\"cores\":%d,\"flash_mb\":%u,\"littlefs_kb\":%u,\"ota_slot\":\"%s\",\"app_sha256\":\"%s\",\"uptime_ms\":%llu,"
         "\"epochMs\":%llu,"
-        "\"heap_free\":%u,\"heap_min\":%u,\"psram_free\":%u,"
+        "\"heap_free\":%u,\"heap_min\":%u,\"heap_largest\":%u,\"psram_free\":%u,"
         "\"state\":\"%s\",\"mode\":\"%s\",\"pump_owner\":\"%s\",\"faults\":%lu,\"log_drops\":%u,"
         "\"ctrl_us_min\":%u,\"ctrl_us_max\":%u,\"ctrl_us_avg\":%.0f,"
         "\"tele_body_us_max\":%u,\"tele_body_us_avg\":%u,\"tele_period_us_max\":%u,"
@@ -271,6 +272,7 @@ static String statusJson() {
         (unsigned long long)(esp_timer_get_time() / 1000ULL),
         (unsigned long long)g_history.wallTimeNow(),
         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
         (unsigned)ESP.getFreePsram(),
         brewStateName(t.state),
         t.psmMode == PsmMode::PROFILE ? "PROFILE" : "PASSIVE",

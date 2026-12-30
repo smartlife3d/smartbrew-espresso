@@ -558,7 +558,13 @@ int ShotHistory::saveExternalShot(const char* profileId, const char* profileName
 
 String ShotHistory::summaryJson() const {
     ScopedFsLock lock(_fsMutex);
-    String out = "{\"ok\":true,\"count\":";
+    String out;
+    // One allocation of the worst-case size. Grown by += the String reallocates once per shot, and
+    // every step up to 4 KB (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) lands in internal RAM and leaves
+    // holes there. Above that threshold malloc places it in PSRAM. The journal sync task calls
+    // this every 20 s.
+    out.reserve(HISTORY_SLOTS * 768 + 64);
+    out = "{\"ok\":true,\"count\":";
     out += String(count());
     out += ",\"shots\":[";
     bool first = true;
