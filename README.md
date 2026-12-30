@@ -78,6 +78,11 @@ make it better (see [Contributing](#contributing)).
   round). All of them show live shot state and control brewing; the web dashboard, Android app, and
   3.5" display also show live pressure, flow, and weight curves. The last 15 shots, with their
   curves, are kept in a brew ledger on the controller.
+- **Brew journal sync.** Link the controller to a
+  [Coffee Brew Logger](https://coffeebrew.smartlife3d.com) account and every finished shot is
+  uploaded on its own, with its pressure, flow and weight curve. Shots wait on the controller
+  through Wi-Fi or server outages and are sent when the link is back
+  ([screenshots](#coffee-brew-logger-sync)).
 - **Works without a client.** Profiles, interlocks and the weight stop all run on the controller,
   so a display or phone that disconnects mid-shot changes nothing.
 
@@ -96,6 +101,33 @@ through it, the pressure holds instead of following the decline.</sub>
 | **Brew screen.** The selected profile's target curve and phases, the scale's weight and flow, and one-tap Start Brew and Grouphead Flush. | **Brew ledger.** The last 15 shots, each with its pressure curve, yield, peak pressure and shot time. |
 | ![Controller settings, Hardware tab: discovered and paired Bluetooth scale, weight and connection status](docs/images/dashboard-scale-pairing.jpg) | ![Grouphead flush in progress: countdown, pressure and flow, Stop Flush button](docs/images/dashboard-grouphead-flush.jpg) |
 | **Scale pairing.** Scan for Bluetooth scales, pair one, tare it and see its connection state. | **Grouphead flush.** A timed rinse of the group, with live pressure and flow and a stop button. |
+
+### Coffee Brew Logger sync
+
+New in 1.7.0. Pair the controller with your
+[Coffee Brew Logger](https://coffeebrew.smartlife3d.com) journal once, and each shot you pull
+shows up there within about a minute of it ending. There is nothing to export or type in.
+
+![A shot in Coffee Brew Logger synced from the controller: dose, yield, time, bean, grinder and brewer, with the shot's pressure curve over the profile target and a 9.7 bar peak](docs/images/sync-brew-logger-sync-history.png)
+<sub>**A synced shot in the journal.** The controller sends the yield, shot time, profile, peak
+pressure and the full pressure, target, flow and weight curve. The journal fills in the bean,
+grinder, brewer, dose, grind and temperature from the device's brew defaults.</sub>
+
+| | |
+|---|---|
+| ![Controller settings, Tools tab: Coffee Brew Logger section showing Linked, an empty upload queue, the last sync time, Resync shots and Unlink](docs/images/sync-controller-sync-setup.png) | ![Coffee Brew Logger, Connected devices: a linked SmartBrew device with its brew defaults, plus Show pairing code and Enter code from device to add another](docs/images/sync-brew-logger-sync-setup.png) |
+| **On the controller** (Settings → Tools → Coffee Brew Logger). Link status, upload queue, last sync, **Resync shots** and **Unlink**. | **In the journal** (Connected devices). Pair with a code shown on either side, then set the brew defaults that each synced shot starts from. |
+
+- **Pairing works from either side.** The controller shows a code to enter in the journal, or
+  the journal shows one to type on the controller. Approve the link in the journal.
+- **Only new shots are sent.** Shots already on the controller when you pair stay local.
+  **Resync shots** queues the shots recorded since pairing again, and the journal skips any it
+  already holds.
+- **It runs in the background.** Shots wait in an outbox of up to 100 on the controller that
+  survives a reboot, and failed uploads are retried with backoff. Sync pauses while a shot is
+  brewing or a firmware update is running. Simulated shots are never sent.
+- All traffic uses certificate-verified TLS to a fixed host. The device token stays on the
+  controller.
 
 ### Dedicated displays
 
@@ -215,7 +247,7 @@ src/                     controller firmware
   hal/                   power stage (zero-cross, TRIAC), pressure sensor, button relay
   control/               PID, profile engine, shot ledger, flow and weight rules
   scale/                 BLE scale manager and drivers
-  network/               Wi-Fi, web server and API, UART bridge, OTA
+  network/               Wi-Fi, web server and API, UART bridge, OTA, Coffee Brew Logger sync
 data/index.html          web dashboard (compiled into the firmware at build time)
 display-waveshare-3.5/   Waveshare 3.5" touch display firmware (LVGL)
 display-waveshare-2.0/   Waveshare 2.0" landscape touch display firmware (LVGL)
