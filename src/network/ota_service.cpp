@@ -18,6 +18,12 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <mbedtls/platform.h>
+#include <time.h>
+
+// TLS certificate validity checks need wall-clock time. Before SNTP sync the clock reads near
+// 1970 and every certificate looks "not yet valid", so OTA refuses to connect until it is set
+// (same threshold as journal_client).
+static constexpr time_t kOtaMinValidEpoch = 1700000000;
 
 // -------------------------------------------------------------------------------------------------
 // The precompiled Arduino IDF is built with CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: every mbedTLS
@@ -395,6 +401,26 @@ bool OtaService::finishUpload(void* owner, bool& outOk) {
     return true;
 }
 
+void OtaService::abortUpload(void* owner) {
+    if (!owner) return;
+    uint32_t sid = 0;
+    bool owns = false;
+    portENTER_CRITICAL(&_sessionMux);
+    owns = (_sessionKind == OtaSessionKind::UPLOAD &&
+            _sessionState == OtaSessionState::ACTIVE &&
+            _uploadOwner == owner);
+    if (owns) {
+        _aborted.store(true, std::memory_order_release);
+        _sessionAborting = true;
+        sid = _sessionId;
+    }
+    portEXIT_CRITICAL(&_sessionMux);
+    if (!owns) return;   // finalized, already cleaned up, or another request's session
+    SB_LOGW("OTA upload connection closed before completion - aborting and recovering");
+    finishSession(sid, /*success=*/false, /*keepMaintenanceForReboot=*/false,
+                  "upload connection closed before completion");
+}
+
 void OtaService::onUploadStart() {
     // State (_result, _aborted, _written, _lastChunkMs) was already initialized during admission
     // so an abort arriving during disarmForFlash() is preserved.
@@ -567,6 +593,11 @@ bool OtaService::updateFromUrl(const char* url) {
         strlcpy(_lastError, "HTTPS URL required", sizeof(_lastError));
         return false;
     }
+    if (time(nullptr) < kOtaMinValidEpoch) {
+        SB_LOGE("OTA from URL rejected: system clock not synced, cannot validate TLS certificate");
+        strlcpy(_lastError, "clock not synced (TLS needs time)", sizeof(_lastError));
+        return false;
+    }
 
     uint32_t sessionId = 0;
     if (!tryBeginDownload(sessionId)) {
@@ -588,10 +619,10 @@ bool OtaService::updateFromUrl(const char* url) {
 
     HTTPClient http;
     WiFiClientSecure secureClient;
-    // TODO(security): Pin DigiCert Global Root G2 (or Mozilla CA bundle) via
-    // secureClient.setCACert(...) instead of setInsecure(). ESP-IDF's embedded SHA-256 check only
-    // verifies transfer integrity, not authenticity against a LAN MITM.
-    secureClient.setInsecure();
+    // Verified TLS against the built-in Mozilla CA bundle (covers github.com and the
+    // objects.githubusercontent.com / release-assets redirect hosts). This authenticates the
+    // server; ESP-IDF's embedded SHA-256 check separately verifies image integrity only.
+    secureClient.useBuiltinCACertBundle();
     const bool httpBegun = http.begin(secureClient, url);
     if (!httpBegun) {
         _result.store(OtaResult::ERROR, std::memory_order_relaxed);
@@ -809,15 +840,20 @@ bool OtaService::checkRelease(OtaChannel channel) {
 
     if (WiFi.status() != WL_CONNECTED) { finishCheck(false, "not connected to Wi-Fi"); return false; }
 
+    if (time(nullptr) < kOtaMinValidEpoch) {
+        SB_LOGE("OTA release check rejected: system clock not synced, cannot validate TLS certificate");
+        finishCheck(false, "clock not synced (TLS needs time)");
+        return false;
+    }
+
     char url[160];
     snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/tags/%s",
              SB_OTA_REPO, _rel.tag);
 
     WiFiClientSecure client;
-    // TODO(security): Pin DigiCert Global Root G2 (or Mozilla CA bundle) via client.setCACert(...)
-    // instead of setInsecure(). ESP-IDF's embedded SHA-256 check verifies image integrity only, not
-    // transport authenticity.
-    client.setInsecure();
+    // Verified TLS against the built-in Mozilla CA bundle (api.github.com is covered). ESP-IDF's
+    // embedded SHA-256 check verifies image integrity only; this provides transport authenticity.
+    client.useBuiltinCACertBundle();
     HTTPClient http;
     if (!http.begin(client, url)) { finishCheck(false, "bad URL"); return false; }
     http.setUserAgent("espresso-profile-controller");   // the GitHub API rejects requests without one

@@ -60,6 +60,9 @@ public:
     // ownership, or retains maintenance lock on success while the reboot timer runs.
     // Returns false if `owner` does not own the active upload session.
     bool finishUpload(void* owner, bool& outOk);
+    // Called when the upload request's TCP connection closes. Runs failure recovery at once if
+    // `owner` still owns an ACTIVE (not finalized) upload session; otherwise a no-op.
+    void abortUpload(void* owner);
     void onUploadStart();
     void onUploadChunk(void* owner, uint8_t* data, size_t len, size_t index, size_t total, bool final);
     // True while any OTA session (upload, download, abort wind-down, or post-flash reboot wait)

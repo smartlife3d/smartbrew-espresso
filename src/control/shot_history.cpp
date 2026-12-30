@@ -11,6 +11,7 @@
 #include <FS.h>
 #include <time.h>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 
 #define HISTORY_DIR   "/history"
 #define HISTORY_SLOTS 15
@@ -227,11 +228,13 @@ void ShotHistory::ensureDir() {
     }
 }
 
-void ShotHistory::resetCapture(const char* profId, const char* profName) {
+void ShotHistory::resetCapture(const char* profId, const char* profName, ShotMeta meta) {
     _count     = 0;
     _peakBar   = 0.0f;
     _doseG     = 0.0f;
     _settledDoseG = 0.0f;
+    _meta      = meta;   // reset for every capture so a flush never inherits the last shot's origin
+    _captureTouchMs.store(millis(), std::memory_order_release);
     _capturing = true;
     if (profId && profName) {
         strlcpy(_profileId,   profId,   sizeof(_profileId));
@@ -265,6 +268,7 @@ void ShotHistory::freezeShot(uint32_t shotDurationMs) {
     _frozen.durationMs = shotFrozenDurationMs(shotDurationMs, lastSampleMs);
     strlcpy(_frozen.profileId,   _profileId,   sizeof(_frozen.profileId));
     strlcpy(_frozen.profileName, _profileName, sizeof(_frozen.profileName));
+    _frozen.meta = _meta;
     _frozen.valid = true;
     // This shot's capture ends here. The next shot starts its own with resetCapture().
     _capturing = false;
@@ -311,11 +315,19 @@ float ShotHistory::doseG() const {
 
 void ShotHistory::addSample(const ShotSample& s) {
     if (!_capturing || !_samples) return;
+    // Stamped before the capacity check: a shot longer than the buffer is still in progress.
+    _captureTouchMs.store(millis(), std::memory_order_relaxed);
     if (_count >= SB_HISTORY_ON_SHOT) return;
 
     _samples[_count++] = s;
     if (s.pBar > _peakBar) _peakBar = s.pBar;
     if (s.weightG > _doseG)  _doseG   = s.weightG;
+}
+
+bool ShotHistory::captureLive(uint32_t maxIdleMs) const {
+    if (!_capturing) return false;
+    const uint32_t touched = _captureTouchMs.load(std::memory_order_acquire);
+    return (uint32_t)(millis() - touched) < maxIdleMs;
 }
 
 void ShotHistory::setWallTime(uint64_t epochMs) {
@@ -324,16 +336,18 @@ void ShotHistory::setWallTime(uint64_t epochMs) {
     SB_LOGD("Wall time synced to epoch %llu ms", (unsigned long long)epochMs);
 }
 
-uint64_t ShotHistory::wallTimeNow() const {
+uint64_t ShotHistory::wallTimeNow(TimeQuality* qualityOut) const {
     const uint64_t base = _wallBaseMs.load(std::memory_order_acquire);
     if (base == 0) {
         // No client has told the controller the time. It keeps its own clock synced from the
         // network, so that is used rather than the uptime - a shot stamped with the uptime would
         // show up in the ledger as a time in 1970.
         time_t now = time(nullptr);
+        if (qualityOut) *qualityOut = deriveTimeQuality(false, (int64_t)now);
         if (now > 1700000000) return (uint64_t)now * 1000ULL;
         return (uint64_t)millis();
     }
+    if (qualityOut) *qualityOut = deriveTimeQuality(true, 0);   // client/import-seeded clock: plausible, not verified
     const uint32_t syncedAt = _wallSyncedAtMs.load(std::memory_order_relaxed);
     return base + (uint64_t)(millis() - syncedAt);
 }
@@ -353,6 +367,7 @@ int ShotHistory::saveShot() {
     float    peak = 0.0f;
     char     profId[40] = {0};
     char     profName[SB_PROFILE_NAME_LEN] = {0};
+    ShotMeta meta;
 
     portENTER_CRITICAL(&_captureMux);
     frozen = _frozen.valid;
@@ -366,6 +381,7 @@ int ShotHistory::saveShot() {
         peak  = frozen ? _frozen.peakBar : _peakBar;
         strlcpy(profId,   frozen ? _frozen.profileId   : _profileId,   sizeof(profId));
         strlcpy(profName, frozen ? _frozen.profileName : _profileName, sizeof(profName));
+        meta = frozen ? _frozen.meta : _meta;
         if (frozen) {
             std::swap(_writeScratch, _frozen.samples);
             _frozen.valid = false;
@@ -382,7 +398,8 @@ int ShotHistory::saveShot() {
     ensureDir();
 
     // Building the document chunk by chunk keeps peak RAM well under the 900-sample worst case.
-    const uint64_t nowMs = wallTimeNow();
+    TimeQuality    tq = TimeQuality::Unknown;   // from the same clock decision as nowMs
+    const uint64_t nowMs = wallTimeNow(&tq);
     char           slotName[32];
     snprintf(slotName, sizeof(slotName), "%s/%u.json", HISTORY_DIR, (unsigned)_nextSlot);
     char           tmpPath[36];
@@ -399,15 +416,19 @@ int ShotHistory::saveShot() {
     jsonEscape(profId, escId, sizeof(escId));
     jsonEscape(profName, escName, sizeof(escName));
 
+    // The event id lets the journal drop a retried upload of the same shot. It is random rather
+    // than derived from slot/seq, because those are reused when the ring wraps.
+    uint8_t idBytes[16];
+    esp_fill_random(idBytes, sizeof(idBytes));
+    char eventId[33];
+    formatEventId(idBytes, eventId);
+
     const uint32_t seqNum = _nextSeq ? _nextSeq : 1U;
-    char head[512];
-    const int hn = snprintf(head, sizeof(head),
-             "{\"slot\":%u,\"seq\":%lu,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
-             "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,\"s\":[",
-             _nextSlot, (unsigned long)seqNum, _nextSlot, (unsigned long long)nowMs,
-             escId, escName,
-             (unsigned long long)nowMs, (unsigned long)durMs,
-             safeFloat(peak), safeFloat(writtenDose), safeFloat(writtenDose), count);
+    char head[768];
+    const ShotHeaderFields hf{_nextSlot, seqNum, escId, escName, nowMs, durMs,
+                              safeFloat(peak), safeFloat(writtenDose), count,
+                              eventId, meta, tq};
+    const int hn = formatShotHeader(head, sizeof(head), hf, true);
     bool writeOk = (hn > 0 && (size_t)hn < sizeof(head));
     if (writeOk) {
         writeOk = (f.write((const uint8_t*)head, (size_t)hn) == (size_t)hn);
@@ -474,10 +495,16 @@ int ShotHistory::saveExternalShot(const char* profileId, const char* profileName
         return -1;
     }
 
+    TimeQuality tq = TimeQuality::Unknown;
     if (epochMs == 0) {
-        epochMs = wallTimeNow();
-    } else if (_wallBaseMs.load(std::memory_order_acquire) == 0 && epochMs > 1000000000000ULL) {
-        setWallTime(epochMs);
+        // The controller's own clock supplies the stamp, so its quality describes that clock.
+        epochMs = wallTimeNow(&tq);
+    } else {
+        // The caller supplied the stamp: plausible, not proven synced.
+        tq = externalTimeQuality(epochMs);
+        if (tq == TimeQuality::Estimated && _wallBaseMs.load(std::memory_order_acquire) == 0) {
+            setWallTime(epochMs);
+        }
     }
 
     char escId[84];
@@ -485,15 +512,19 @@ int ShotHistory::saveExternalShot(const char* profileId, const char* profileName
     jsonEscape(profileId ? profileId : "custom", escId, sizeof(escId));
     jsonEscape(profileName ? profileName : "Custom", escName, sizeof(escName));
 
+    // Imported curves are classified "external" so the journal never syncs them as controller shots.
+    uint8_t idBytes[16];
+    esp_fill_random(idBytes, sizeof(idBytes));
+    char eventId[33];
+    formatEventId(idBytes, eventId);
+    const ShotMeta meta{ShotOrigin::External, false, false};
+
     const uint32_t seqNum = _nextSeq ? _nextSeq : 1U;
-    char head[512];
-    const int hn = snprintf(head, sizeof(head),
-             "{\"slot\":%u,\"seq\":%lu,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
-             "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,\"s\":",
-             slot, (unsigned long)seqNum, slot, (unsigned long long)epochMs,
-             escId, escName,
-             (unsigned long long)epochMs, (unsigned long)durationMs,
-             safeFloat(peakBar), safeFloat(doseG), safeFloat(doseG), 0);
+    char head[768];
+    const ShotHeaderFields hf{slot, seqNum, escId, escName, epochMs, durationMs,
+                              safeFloat(peakBar), safeFloat(doseG), 0,
+                              eventId, meta, tq};
+    const int hn = formatShotHeader(head, sizeof(head), hf, false);
     bool writeOk = (hn > 0 && (size_t)hn < sizeof(head));
     if (writeOk) {
         writeOk = (f.write((const uint8_t*)head, (size_t)hn) == (size_t)hn);
@@ -537,7 +568,7 @@ String ShotHistory::summaryJson() const {
         snprintf(p, sizeof(p), "%s/%d.json", HISTORY_DIR, i);
         File f = LittleFS.open(p, "r");
         if (!f) continue;
-        char buf[384];
+        char buf[768];   // the header grew with the identity fields; this still reaches ,"s":[
         size_t n = f.readBytes(buf, sizeof(buf) - 1);
         f.close();
         buf[n] = '\0';

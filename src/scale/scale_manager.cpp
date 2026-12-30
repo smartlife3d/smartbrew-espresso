@@ -5,6 +5,7 @@
 #include "scale_manager.h"
 #include "logger.h"
 #include "network/aux_bridge.h"
+#include "network/ota_service.h"
 
 #include <esp_wifi.h>
 #include <WiFi.h>
@@ -917,6 +918,34 @@ ScaleSnapshot ScaleManager::tick(uint32_t nowMs, float targetG, bool brewing, bo
 // the task watchdog: connect and service discovery below block for seconds).
 // -------------------------------------------------------------------------------------------------
 void ScaleManager::serviceBle(uint32_t nowMs) {
+    // 0. OTA pause. Scanning and connecting share the radio with Wi-Fi and run NimBLE work that
+    //    competes with flash writes, which stalled uploads and the control loop. While any OTA
+    //    session is busy: stop a running scan and leave every queued request (scan, pair, tare,
+    //    disconnect) and the reconnect schedule untouched. An established link is kept and its
+    //    driver keepalive still runs. The gate is level-triggered on g_ota.isBusy(), which is
+    //    cleared on every failed/aborted OTA exit, so normal servicing resumes on the next call.
+    if (g_ota.isBusy()) {
+        if (!_otaPaused) {
+            _otaPaused = true;
+            SB_LOGI("OTA in progress - BLE scale scanning paused");
+        }
+        if (state() == ScaleState::SCANNING || _discovering) {
+            stopScan();
+            _scanDeadlineMs = 0;
+        }
+        const ScaleState st = state();
+        if (st == ScaleState::CONNECTED || st == ScaleState::STALE) {
+            if (ScaleDriver* drv = _driver.load(std::memory_order_acquire)) drv->service();
+        }
+        return;
+    }
+    if (_otaPaused) {
+        _otaPaused = false;
+        // Restart the reconnect search promptly rather than after a stale retry deadline.
+        if (scaleConfigured() && !_client) _reconnectAfterMs = nowMs + 500;
+        SB_LOGI("OTA finished - BLE scale scanning resumed");
+    }
+
     // 1. Process queued disconnect / pair / scan / tare requests from HTTP, WS, or Core 1
     bool doDisc = false;
     bool doPair = false;

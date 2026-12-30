@@ -245,6 +245,9 @@ private:
     // --- Discovery scan deadline -----------------------------------------------------------------
     uint32_t _scanDeadlineMs = 0;
 
+    // --- OTA pause (serviceBle() only, Core 0 "ble" task) ----------------------------------------
+    bool     _otaPaused = false;
+
     // --- Discovery buffer -----------------------------------------------------------------------
     bool            _discovering = false;
     uint8_t         _discoveredCount = 0;

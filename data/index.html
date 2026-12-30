@@ -2934,6 +2934,50 @@ button:disabled,
             </div>
           </div>
 
+          <div class="setting-group" id="journal-group">
+            <span class="setting-group-title">Coffee Brew Logger</span>
+            <div class="setting-row">
+              <span class="setting-label">Link Status<span class="setting-hint" id="journal-device-hint">Sends finished shots to Coffee Brew Logger</span><span class="setting-hint">Configure at <a href="https://coffeebrew.smartlife3d.com/settings" target="_blank" rel="noopener" style="color:var(--accent-cyan); text-decoration:none;">coffeebrew.smartlife3d.com</a></span></span>
+              <span id="journal-state" style="font-family:var(--font-mono); color:var(--text-muted);">Loading…</span>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label">Upload Queue</span>
+              <span id="journal-queue" style="font-family:var(--font-mono); color:var(--text-muted);">–</span>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label">Last Sync</span>
+              <span id="journal-last-sync" style="font-family:var(--font-mono); color:var(--text-muted);">–</span>
+            </div>
+            <div id="journal-error" style="display:none; font-size:11px; color:var(--accent-rose);"></div>
+
+            <div id="journal-unlinked-actions" style="display:none; flex-direction:column; gap:8px;">
+              <div class="setting-row">
+                <span class="setting-label">Pair from the Controller<span class="setting-hint">Shows a code to enter in Coffee Brew Logger</span></span>
+                <button class="action-btn" id="btn-journal-pair">Start pairing</button>
+              </div>
+              <div id="journal-pairing-box" style="display:none; text-align:center; padding:10px; border:1px dashed rgba(0, 240, 255, 0.35); border-radius:10px;">
+                <div id="journal-pairing-code" style="font-family:var(--font-mono); font-size:32px; font-weight:800; letter-spacing:6px; color:var(--accent-cyan);">…</div>
+                <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Enter this code in Coffee Brew Logger Settings &gt; Connected devices</div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">Use a Journal Code<span class="setting-hint">Code shown by Coffee Brew Logger</span></span>
+                <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                  <input type="text" id="journal-claim-code" class="text-input" style="min-width:0; max-width:120px; font-family:var(--font-mono);" placeholder="XXXX" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  <button class="action-btn-secondary" id="btn-journal-claim" style="flex-shrink:0;">Link with journal code</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="journal-resync-row" style="display:none;">
+              <span class="setting-label">Resync Shots<span class="setting-hint">Queues the controller shots in the history again; shots already in the journal are not duplicated</span></span>
+              <button class="action-btn-secondary" id="btn-journal-resync">Resync shots</button>
+            </div>
+            <div class="setting-row" id="journal-linked-actions" style="display:none;">
+              <span class="setting-label">Remove Link<span class="setting-hint">Stops uploading shots to Coffee Brew Logger</span></span>
+              <button class="action-btn-danger" id="btn-journal-unlink">Unlink</button>
+            </div>
+          </div>
+
           <div class="setting-group">
             <span class="setting-group-title">Controller Maintenance</span>
             <div class="setting-row">
@@ -5370,12 +5414,10 @@ for (let s = 1; s <= steps; s++) {
     if (!msg) return;
 
     // Synchronize simulation mode from controller if changed externally
-    if (msg.sim !== undefined && (Date.now() - localSimChangePendingMs > 4000)) {
+    if (msg.sim !== undefined && !simRequestInFlight && (Date.now() - localSimChangePendingMs > 4000)) {
       const mcuSim = !!msg.sim;
       if (isSimulator !== mcuSim) {
-        isSimulator = mcuSim;
-        localStorage.setItem("isSimulator", isSimulator ? "true" : "false");
-        if ($("selSimMode")) $("selSimMode").value = isSimulator ? "1" : "0";
+        setLocalSimState(mcuSim);
         scheduleTelemetryRender();
       }
     }
@@ -8639,6 +8681,7 @@ for (let s = 1; s <= samples; s++) {
         refreshScaleStatus();   // so does the BLE scale panel
       } else if (btn.dataset.tab === "tab-tools") {
         fetchSystemData();   // also drives the bench-tools group visibility
+        fetchJournalStatus();   // Coffee Journal link panel
       }
     };
   });
@@ -8652,6 +8695,8 @@ for (let s = 1; s <= samples; s++) {
       $("flush-countdown").textContent = `${flushDurationSec.toFixed(1)}s Rinse Cycle`;
     }
     if ($("selSimMode")) $("selSimMode").value = isSimulator ? "1" : "0";
+    if ($("selSimHw")) $("selSimHw").value = isSimulator ? "on" : "off";
+    syncSimFromDevice();
 
     fetch("/api/v1/config")
       .then(r => r.json())
@@ -8696,26 +8741,185 @@ for (let s = 1; s <= samples; s++) {
     };
   }
 
+  // The selects (hardware tab and bench tools), isSimulator and localStorage are only a mirror of
+  // the controller. Write them all from one place so they cannot drift apart.
+  function setLocalSimState(on) {
+    isSimulator = !!on;
+    localStorage.setItem("isSimulator", isSimulator ? "true" : "false");
+    if ($("selSimMode")) $("selSimMode").value = isSimulator ? "1" : "0";
+    if ($("selSimHw")) $("selSimHw").value = isSimulator ? "on" : "off";
+    updateBenchInputs();
+  }
+
+  // Bench pressure/duty inputs only make sense against the simulator.
+  function updateBenchInputs() {
+    ["numSimBar", "numManualDuty"].forEach(id => {
+      const el = $(id);
+      if (el) el.disabled = !isSimulator;
+    });
+  }
+
+  // Read the controller's real simulation flag (page load, after config reloads). The localStorage
+  // value is only a first guess until this answers.
+  function syncSimFromDevice() {
+    fetch("/api/v1/status")
+      .then(r => r.json())
+      .then(s => {
+        if (!s || s.sim === undefined || simRequestInFlight) return;
+        if (isSimulator !== !!s.sim) {
+          setLocalSimState(!!s.sim);
+          updateUI();
+          drawChart();
+        }
+      }).catch(() => {});
+  }
+
+  // Ask the controller to switch simulation mode over the single HTTP path. The local state only
+  // follows the controller's answer; any failure restores what was shown before.
+  let simRequestInFlight = false;
+  async function requestSimMode(want) {
+    const prev = isSimulator;
+    const sels = [$("selSimMode"), $("selSimHw")].filter(Boolean);
+    simRequestInFlight = true;
+    // Keep telemetry from overwriting the selects while the request is pending.
+    localSimChangePendingMs = Date.now();
+    sels.forEach(s => { s.disabled = true; });
+    let errMsg = null;
+    try {
+      // Manual duty and the pressure override are not cleared by the firmware when SIM turns off,
+      // and the inputs that could clear them are disabled once SIM is off. Clear them first.
+      if (!want && prev) await clearBenchOverrides();
+      const r = await fetch(`/api/v1/bench/sim?on=${want ? "1" : "0"}`, { method: "POST" });
+      let j = null;
+      try { j = await r.json(); } catch (e) {}
+      if (!r.ok || !j || j.ok !== true || typeof j.simulator !== "boolean") {
+        errMsg = (j && j.err) || `HTTP ${r.status}`;
+      } else {
+        setLocalSimState(j.simulator);
+        localSimChangePendingMs = Date.now();
+        showToast(j.simulator
+          ? "Simulation mode enabled (virtual simulation active)"
+          : "Simulation mode disabled (hardware active)");
+      }
+    } catch (e) {
+      errMsg = "the controller did not answer";
+    } finally {
+      simRequestInFlight = false;
+      sels.forEach(s => { s.disabled = false; });
+    }
+    if (errMsg !== null) {
+      setLocalSimState(prev);
+      localSimChangePendingMs = 0;   // let telemetry correct us right away
+      showToast("Simulation toggle failed: " + errMsg);
+      console.warn("[Cockpit] SIM toggle failed:", errMsg);
+    }
+    updateUI();
+    drawChart();
+    return errMsg === null;
+  }
+
   if ($("selSimMode")) {
     $("selSimMode").onchange = () => {
-      isSimulator = $("selSimMode").value === "1";
-      localStorage.setItem("isSimulator", isSimulator ? "true" : "false");
-      localSimChangePendingMs = Date.now();
-
-      fetch(`/api/v1/bench/sim?on=${isSimulator ? "1" : "0"}`, { method: "POST" }).catch(() => {});
-      if (wsConnected) {
-        sendCommand({ cmd: "SIM", on: isSimulator });
-      }
-
-      if (!isSimulator) {
-        showToast("Simulation mode disabled (hardware active)");
-      } else {
-        showToast("Simulation mode enabled (virtual simulation active)");
-      }
-      updateUI();
-      drawChart();
+      requestSimMode($("selSimMode").value === "1");
     };
   }
+
+  // ---- Bench hardware simulation tools (SB_BENCH builds; group shown when status.bench) ----
+  // Firmware params (web_api.cpp): bench/sim/bar reads "bar" (fake sensor reading, sim only);
+  // MANUAL_POWER requires "pct" as a POST body param (hasParam(.., true)),
+  // pct < 0 clears manual power.
+  let benchManualActive = false;
+  let benchOverrideActive = false;
+
+  async function postBench(url, body) {
+    try {
+      const r = await fetch(url, body ? { method: "POST", body } : { method: "POST" });
+      let j = null;
+      try { j = await r.json(); } catch (e) {}
+      if (!r.ok || !j || j.ok !== true) return { ok: false, err: (j && j.err) || `HTTP ${r.status}` };
+      return { ok: true, j };
+    } catch (e) {
+      return { ok: false, err: "the controller did not answer" };
+    }
+  }
+
+  async function clearBenchOverrides() {
+    if (benchManualActive) {
+      const res = await postBench("/api/v1/cmd/MANUAL_POWER", new URLSearchParams({ pct: "-1" }));
+      if (res.ok) {
+        benchManualActive = false;
+        if ($("numManualDuty")) $("numManualDuty").value = "0";
+      } else {
+        showToast("Clearing manual duty failed: " + res.err);
+      }
+    }
+    if (benchOverrideActive) {
+      const res = await postBench("/api/v1/bench/sim/bar?bar=0");
+      if (res.ok) {
+        benchOverrideActive = false;
+        if ($("numSimBar")) $("numSimBar").value = "0.0";
+      } else {
+        showToast("Clearing simulated pressure failed: " + res.err);
+      }
+    }
+  }
+
+  if ($("selSimHw")) {
+    $("selSimHw").onchange = async () => {
+      const ok = await requestSimMode($("selSimHw").value === "on");
+      // requestSimMode already restores state on failure; re-apply so both selects match.
+      if (!ok) setLocalSimState(isSimulator);
+    };
+  }
+
+  if ($("numSimBar")) {
+    $("numSimBar").onchange = async () => {
+      const el = $("numSimBar");
+      if (!isSimulator) { updateBenchInputs(); return; }
+      const raw = el.value.trim();
+      let url = "/api/v1/bench/sim/bar?bar=0";
+      let bar = null;
+      if (raw !== "") {
+        bar = Number(raw);
+        if (!Number.isFinite(bar) || bar < 0 || bar > 16) {
+          showToast("Simulated pressure must be between 0 and 16 bar");
+          return;
+        }
+        url = "/api/v1/bench/sim/bar?bar=" + encodeURIComponent(String(bar));
+      }
+      const res = await postBench(url);
+      if (!res.ok) {
+        showToast("Simulated pressure failed: " + res.err);
+        return;
+      }
+      benchOverrideActive = bar !== null;
+    };
+  }
+
+  if ($("numManualDuty")) {
+    $("numManualDuty").onchange = async () => {
+      const el = $("numManualDuty");
+      if (!isSimulator) { updateBenchInputs(); return; }
+      const raw = el.value.trim();
+      let pct = -1;   // empty field clears manual power
+      if (raw !== "") {
+        pct = Number(raw);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+          showToast("Manual duty must be between 0 and 100 %");
+          return;
+        }
+      }
+      const res = await postBench("/api/v1/cmd/MANUAL_POWER", new URLSearchParams({ pct: String(pct) }));
+      if (!res.ok) {
+        showToast("Manual duty failed: " + res.err);
+        return;
+      }
+      benchManualActive = pct >= 0;
+    };
+  }
+
+  if ($("selSimHw")) $("selSimHw").value = isSimulator ? "on" : "off";
+  updateBenchInputs();
 
   // Save Hardware Settings (Tab 1: Machine Hardware Configuration & Flush duration)
   if ($("btn-save-hardware")) {
@@ -8727,17 +8931,8 @@ for (let s = 1; s <= samples; s++) {
         $("flush-countdown").textContent = `${flushDurationSec.toFixed(1)}s Rinse Cycle`;
       }
 
-      if ($("selSimMode")) {
-        isSimulator = $("selSimMode").value === "1";
-        localStorage.setItem("isSimulator", isSimulator ? "true" : "false");
-        localSimChangePendingMs = Date.now();
-        fetch(`/api/v1/bench/sim?on=${isSimulator ? "1" : "0"}`, { method: "POST" }).catch(() => {});
-        if (wsConnected) {
-          sendCommand({ cmd: "SIM", on: isSimulator });
-        }
-        updateUI();
-        drawChart();
-      }
+      // Simulation mode is not saved here: the select applies it to the controller on change
+      // (requestSimMode) and reverts itself if the controller refuses.
 
       const body = {
         pump: $("selPump").value,
@@ -8916,6 +9111,257 @@ for (let s = 1; s <= samples; s++) {
         if (res.ok) showToast("Zero calibration running in background…");
       });
   };
+
+  // Coffee Journal link (Tools tab). Status is polled every 10 s while the Tools tab is open, and
+  // every 2 s while a pairing or code claim is in progress. Every timer stops when the settings
+  // modal closes, whichever way it closes (✕, overlay click), via the observer below.
+  const JOURNAL_POLL_FAST_MS = 2000;
+  const JOURNAL_POLL_SLOW_MS = 10000;
+  const JOURNAL_WAIT_GRACE_MS = 6000;   // time for the controller to enter pairing after a POST
+  // The sync task applies a resync on its next scan: at once when idle, after an upload in flight
+  // (TLS, up to ~20 s), or after a shot being brewed. Polled fast until then.
+  const JOURNAL_RESYNC_TIMEOUT_MS = 45000;
+  let journalResyncId = 0;              // id of the resync request waiting for its result (0: none)
+  let journalResyncSince = 0;
+  let journalPollTimer = null;
+  let journalFetchSeq = 0;              // only the newest status request renders and reschedules
+  let journalWaiting = false;           // true after Start pairing / claim, until linked or ended
+  let journalWaitSince = 0;
+  let journalBusy = false;              // a POST is in flight
+  let journalActionError = "";          // last POST failure / pairing outcome, shown until the next action
+  let journalLastStatus = null;
+
+  function journalModalOpen() {
+    const m = $("settings-modal");
+    return !!m && !m.classList.contains("hidden");
+  }
+  function journalToolsVisible() {
+    const p = $("tab-tools");
+    return journalModalOpen() && !!p && !p.classList.contains("hidden");
+  }
+  function stopJournalPoll() {
+    if (journalPollTimer) {
+      clearTimeout(journalPollTimer);
+      journalPollTimer = null;
+    }
+  }
+  function scheduleJournalPoll() {
+    stopJournalPoll();
+    if (!journalModalOpen()) { journalWaiting = false; journalResyncId = 0; return; }
+    if (!journalWaiting && !journalToolsVisible()) return;
+    journalPollTimer = setTimeout(() => {
+      journalPollTimer = null;
+      fetchJournalStatus();
+    }, (journalWaiting || journalResyncId > 0) ? JOURNAL_POLL_FAST_MS : JOURNAL_POLL_SLOW_MS);
+  }
+  function setJournalError(msg) {
+    const el = $("journal-error");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.style.whiteSpace = "pre-line";
+    el.style.display = msg ? "block" : "none";
+  }
+
+  function renderJournalStatus(st) {
+    const s = st || {};
+    const linked = !!s.linked;
+    const stateStr = String(s.state || "").toLowerCase();
+    const pairingNow = !linked && (stateStr.indexOf("pair") >= 0 || (journalWaiting && !!s.pairingCode));
+
+    // End the fast poll: linked, or the controller left pairing after the grace period.
+    if (journalWaiting) {
+      if (linked) {
+        journalWaiting = false;
+        journalActionError = "";
+        showToast("Linked to Coffee Brew Logger");
+      } else if (!pairingNow && Date.now() - journalWaitSince > JOURNAL_WAIT_GRACE_MS) {
+        journalWaiting = false;
+        if (!s.error) journalActionError = "Pairing ended without a link. Try again.";
+      }
+    }
+
+    const stateEl = $("journal-state");
+    if (linked) {
+      stateEl.textContent = "● Linked";
+      stateEl.style.color = "var(--accent-emerald)";
+    } else if (pairingNow) {
+      stateEl.textContent = "◌ Pairing…";
+      stateEl.style.color = "var(--accent-amber)";
+    } else {
+      stateEl.textContent = "○ Unlinked";
+      stateEl.style.color = "var(--text-muted)";
+    }
+    $("journal-device-hint").textContent = (linked && s.uuidSuffix)
+      ? `Device …${s.uuidSuffix}`
+      : "Sends finished shots to Coffee Brew Logger";
+
+    const q = Number(s.queueDepth);
+    let qText = Number.isFinite(q) ? (q === 0 ? "Empty" : `${q} shot${q === 1 ? "" : "s"} queued`) : "–";
+    if (s.curvePending) qText += " · curve pending";
+    $("journal-queue").textContent = qText;
+
+    const ms = Number(s.lastSyncEpochMs);
+    $("journal-last-sync").textContent = (Number.isFinite(ms) && ms > 0)
+      ? new Date(ms).toLocaleString()
+      : "Never";
+
+    const errs = [];
+    if (s.tokenRejected) errs.push("Coffee Brew Logger rejected this controller's token. Unlink and pair again.");
+    if (s.syncError) errs.push("Sync error: " + s.syncError);
+    if (s.error) errs.push(String(s.error));
+    if (journalActionError) errs.push(journalActionError);
+    setJournalError(errs.join("\n"));
+
+    $("journal-unlinked-actions").style.display = linked ? "none" : "flex";
+    $("journal-linked-actions").style.display = linked ? "flex" : "none";
+    $("journal-resync-row").style.display = linked ? "flex" : "none";
+    $("journal-pairing-box").style.display = pairingNow ? "block" : "none";
+    $("journal-pairing-code").textContent = s.pairingCode ? String(s.pairingCode) : "…";
+
+    const pairBtn = $("btn-journal-pair");
+    pairBtn.disabled = journalBusy || pairingNow;
+    pairBtn.textContent = pairingNow ? "Pairing…" : "Start pairing";
+    $("btn-journal-claim").disabled = journalBusy;
+    $("btn-journal-unlink").disabled = journalBusy;
+
+    // Resync outcome: the controller reports the id of the last finished request.
+    if (journalResyncId > 0) {
+      if (Number(s.resyncId) >= journalResyncId && !s.resyncPending) {
+        const c = Number(s.resyncCleared) || 0;
+        const q = Number(s.resyncQueued) || 0;
+        journalResyncId = 0;
+        showToast(q > 0
+          ? `Resync: ${q} shot${q === 1 ? "" : "s"} queued for upload`
+          : (c > 0 ? `Resync: ${c} shot${c === 1 ? "" : "s"} cleared` : "Resync: no shots to upload"));
+      } else if (!linked || Date.now() - journalResyncSince > JOURNAL_RESYNC_TIMEOUT_MS) {
+        journalResyncId = 0;
+        showToast(linked ? "Resync requested; the controller has not scanned yet" : "Resync cancelled: not linked");
+      }
+    }
+    const resyncBtn = $("btn-journal-resync");
+    resyncBtn.disabled = journalBusy || journalResyncId > 0 || !!s.tokenRejected;
+    resyncBtn.textContent = journalResyncId > 0 ? "Resyncing…" : "Resync shots";
+  }
+
+  function fetchJournalStatus() {
+    stopJournalPoll();
+    const seq = ++journalFetchSeq;
+    fetch("/api/v1/journal/status", { cache: "no-store" })
+      .then(r => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(st => {
+        if (seq !== journalFetchSeq) return;
+        journalLastStatus = st;
+        renderJournalStatus(st);
+      })
+      .catch(() => {
+        if (seq !== journalFetchSeq) return;
+        const stateEl = $("journal-state");
+        stateEl.textContent = "Unavailable";
+        stateEl.style.color = "var(--accent-rose)";
+        setJournalError(["Could not read the Coffee Brew Logger status from the controller.", journalActionError]
+          .filter(Boolean).join("\n"));
+      })
+      .then(() => {
+        if (seq === journalFetchSeq) scheduleJournalPoll();
+      });
+  }
+
+  // POST as a urlencoded form; resolves with the JSON body (or {}), rejects with a readable message.
+  function journalPost(path, fields) {
+    const params = new URLSearchParams();
+    Object.keys(fields || {}).forEach(k => params.append(k, fields[k]));
+    return fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: params.toString()
+    }).then(r => r.text().then(txt => {
+      let j = null;
+      try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = null; }
+      if (!r.ok || (j && j.ok === false)) {
+        throw new Error((j && (j.err || j.error)) || ("HTTP " + r.status));
+      }
+      return j || {};
+    }), () => { throw new Error("the controller did not answer"); });
+  }
+  function journalAction(path, fields, onOk, failPrefix) {
+    if (journalBusy) return;
+    journalBusy = true;
+    journalActionError = "";
+    if (journalLastStatus) renderJournalStatus(journalLastStatus);   // disable the buttons
+    journalPost(path, fields)
+      .then(onOk)
+      .catch(err => {
+        journalWaiting = false;
+        journalActionError = `${failPrefix}: ${err.message}`;
+        showToast(journalActionError);
+      })
+      .then(() => {
+        journalBusy = false;
+        fetchJournalStatus();
+      });
+  }
+
+  $("btn-journal-pair").onclick = () => {
+    journalAction("/api/v1/journal/pair", {}, () => {
+      journalWaiting = true;
+      journalWaitSince = Date.now();
+    }, "Could not start pairing");
+  };
+  $("btn-journal-claim").onclick = () => {
+    const input = $("journal-claim-code");
+    const code = input.value.replace(/\s+/g, "");
+    if (!code) {
+      journalActionError = "Enter the code shown in Coffee Brew Logger.";
+      setJournalError(journalActionError);
+      input.focus();
+      return;
+    }
+    journalAction("/api/v1/journal/claim", { code }, () => {
+      input.value = "";
+      journalWaiting = true;
+      journalWaitSince = Date.now();
+      showToast("Linking with Coffee Brew Logger…");
+    }, "Could not link with the journal code");
+  };
+  $("journal-claim-code").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("btn-journal-claim").click(); }
+  });
+  $("btn-journal-unlink").onclick = () => {
+    const q = journalLastStatus ? Number(journalLastStatus.queueDepth) : 0;
+    const note = q > 0 ? `\n\n${q} queued shot${q === 1 ? "" : "s"} may not be uploaded.` : "";
+    if (!confirm("Unlink this controller from Coffee Brew Logger?" + note)) return;
+    journalAction("/api/v1/journal/unlink", {}, () => {
+      journalWaiting = false;
+      showToast("Unlinked from Coffee Brew Logger");
+    }, "Could not unlink");
+  };
+
+  $("btn-journal-resync").onclick = () => {
+    journalAction("/api/v1/journal/resync", {}, (j) => {
+      const id = Number(j && j.id);
+      if (Number.isFinite(id) && id > 0) {
+        journalResyncId = id;
+        journalResyncSince = Date.now();
+        showToast("Resync requested…");
+      } else {
+        showToast("Resync requested");
+      }
+    }, "Could not resync");
+  };
+
+  // Start polling when the modal opens on the Tools tab; stop every timer when it closes.
+  new MutationObserver(() => {
+    if (journalModalOpen()) {
+      if (journalToolsVisible() && !journalPollTimer) fetchJournalStatus();
+    } else {
+      stopJournalPoll();
+      journalFetchSeq++;        // drop any in-flight status reply
+      journalWaiting = false;
+    }
+  }).observe($("settings-modal"), { attributes: true, attributeFilter: ["class"] });
 
   // One renderer for the scale panel. Telemetry (connected, name, battery) and the
   // /api/v1/scale/discovered poll (paired MAC, scan state) both write the shared state above
@@ -9449,12 +9895,10 @@ for (let s = 1; s <= samples; s++) {
                 fetchProfileDetail(targetClean);
               }
             }
-            if (s.sim !== undefined && (Date.now() - localSimChangePendingMs > 4000)) {
+            if (s.sim !== undefined && !simRequestInFlight && (Date.now() - localSimChangePendingMs > 4000)) {
               const mcuSim = !!s.sim;
               if (isSimulator !== mcuSim) {
-                isSimulator = mcuSim;
-                localStorage.setItem("isSimulator", isSimulator ? "true" : "false");
-                if ($("selSimMode")) $("selSimMode").value = isSimulator ? "1" : "0";
+                setLocalSimState(mcuSim);
                 updateUI();
                 drawChart();
               }

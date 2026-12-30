@@ -66,6 +66,7 @@
 #include "network/web_api.h"
 #include "network/aux_bridge.h"
 #include "network/ota_service.h"
+#include "network/journal_client.h"
 
 #include "brew_controller.h"
 
@@ -1039,6 +1040,8 @@ void setup() {
     if (xTaskCreatePinnedToCore(taskBle,       "ble",  8192, nullptr, 2, &hBle,  0) != pdPASS) {
         SB_LOGE("Failed to create Core 0 BLE task");
     }
+    // Core 0: journal shot sync (idle while unlinked; first cycle after 20 s)
+    journalSyncBegin();
 
     SB_BANNER("");
     SB_LOGI("Tasks: ctrl(Core 1, 100Hz) tele(Core 0, 20/10/2 Hz) ble(Core 0, 20 Hz) loop(Core 1, services) - running.");

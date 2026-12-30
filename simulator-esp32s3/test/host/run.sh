@@ -64,6 +64,9 @@ echo "Building host tests from the real simulator sources..."
 # controller's source tree, so they can be driven straight from the real source.
 "$CXX" $FLAGS -I"$ROOT/src/control" -o "$OUT/test_shot_tail" "$HERE/test_shot_tail.cpp"
 
+# Shot identity / classification helpers (event id, origin) are header-only as well.
+"$CXX" $FLAGS -I"$ROOT/src/control" -o "$OUT/test_shot_meta" "$HERE/test_shot_meta.cpp"
+
 rc=0
 "$OUT/test_physics"       || rc=1
 "$OUT/test_button"        || rc=1
@@ -71,6 +74,7 @@ rc=0
 "$OUT/test_weight_settle" || rc=1
 "$OUT/test_settle_chain"  || rc=1
 "$OUT/test_shot_tail"     || rc=1
+"$OUT/test_shot_meta"     || rc=1
 "$OUT/test_pump_flow"     || rc=1
 
 if [ $rc -eq 0 ]; then

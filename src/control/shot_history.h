@@ -14,12 +14,19 @@
 #include <freertos/semphr.h>
 #include "profile_types.h"
 #include "control/profile_engine.h"
+#include "control/shot_meta.h"
 
 class ShotHistory {
 public:
     void begin();
 
-    void resetCapture(const char* profId = nullptr, const char* profName = nullptr);
+    // meta classifies the shot for the journal sync (origin, simulation, scale). The default is
+    // "unknown", so a caller that does not pass it stores exactly what it stored before. The
+    // metadata is immutable once a capture starts: it is copied into the frozen shot at freeze, so
+    // a later capture can never overwrite the classification of a shot waiting to be written.
+    void resetCapture(const char* profId = nullptr, const char* profName = nullptr,
+                      ShotMeta meta = ShotMeta{});
+
     void addSample(const ShotSample& s);
 
     // Appends a sample to the shot that is waiting to be written - the post-shot tail.
@@ -57,9 +64,17 @@ public:
     int  nextSlot() const { return _nextSlot; }
     bool captureActive() const { return _capturing; }
 
+    // True while a capture is open AND it was started or fed a sample within maxIdleMs.
+    // captureActive() alone is not proof of a shot in progress: resetCapture() opens a capture
+    // that only freezeShot()/saveShot() close, and several paths never reach either (TARE or
+    // RESET while idle, a passive/autofill capture under 5 s, a start that is never
+    // acknowledged). Such a capture never receives samples, so it reads as not live here.
+    bool captureLive(uint32_t maxIdleMs) const;
+
     // Wall-clock synchronization from client / NTP
     void     setWallTime(uint64_t epochMs);
-    uint64_t wallTimeNow() const;
+    // qualityOut, if given, receives the quality of the clock that produced the returned value.
+    uint64_t wallTimeNow(TimeQuality* qualityOut = nullptr) const;
 
     uint16_t sampleCount() const { return _count; }
     float    peakBar()  const { return _peakBar; }
@@ -88,6 +103,7 @@ private:
         uint32_t   durationMs = 0;
         char       profileId[40] = {0};
         char       profileName[SB_PROFILE_NAME_LEN] = {0};
+        ShotMeta   meta;
         bool       valid      = false;
     };
 
@@ -99,11 +115,13 @@ private:
     ShotSample* _writeScratch = nullptr;
     uint16_t   _count = 0;
     bool       _capturing = false;
+    std::atomic<uint32_t> _captureTouchMs{0};   // millis() of resetCapture() / last addSample()
     float      _peakBar = 0.0f;
     float      _doseG = 0.0f;
     float      _settledDoseG = 0.0f;    // the settled yield of the live capture
     char       _profileId[40] = {0};
     char       _profileName[SB_PROFILE_NAME_LEN] = {0};
+    ShotMeta   _meta;                   // classification of the live capture
     uint8_t    _nextSlot = 0;
     uint32_t   _nextSeq  = 1;
     bool       _ready = false;

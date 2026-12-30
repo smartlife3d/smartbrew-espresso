@@ -18,6 +18,7 @@
 #include "scale/scale_manager.h"
 #include "wifi_portal.h"
 #include "ota_service.h"
+#include "journal_client.h"
 #include "brew_controller.h"
 
 #include <ArduinoJson.h>
@@ -1362,6 +1363,13 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
                 }
                 return;
             }
+            if (index == 0) {
+                // A dropped connection never reaches the completion handler above; recover the
+                // session immediately instead of waiting for the 30 s stall watchdog.
+                // abortUpload() is owner-checked, so a normal close after finishUpload() or a
+                // successful flash is a no-op.
+                req->onDisconnect([req]() { g_ota.abortUpload(req); });
+            }
             g_ota.onUploadChunk(req, data, len, index, req->contentLength(), final);
         }
     );
@@ -1437,6 +1445,111 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
         g_brew.setSimulationMode(enable);
         sendJson(r, String("{\"ok\":true,\"simulator\":") + (enable ? "true" : "false") + "}");
     });
+
+    // ---- journal link ----------------------------------------------------------------------------
+    // Handlers only read/flip state and start the pairing task; all journal network I/O runs in
+    // that task. The device token is never part of any response.
+    http->on("/api/v1/journal/status", HTTP_GET, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        const JournalStatus s = journalStatus();
+        auto clean = [](const char* in) {
+            String outStr;
+            for (const char* p = in; *p; ++p) {
+                if (*p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x7f) outStr += *p;
+            }
+            return outStr;
+        };
+        const String err = clean(s.error);
+        String out = String("{\"linked\":") + (s.linked ? "true" : "false") +
+                     ",\"state\":\"" + journalStateName(s.state) + "\"";
+        // pairingCode is [A-Z0-9]{8} (validated in journal_client) and only set while pairing.
+        if (s.state == JournalLinkState::Pairing && s.pairingCode[0])
+            out += String(",\"pairingCode\":\"") + s.pairingCode + "\"";
+        out += ",\"error\":\"" + err + "\",\"uuidSuffix\":\"" + s.uuidSuffix + "\"";
+        char sync[128];
+        snprintf(sync, sizeof(sync),
+                 ",\"queueDepth\":%u,\"curvePending\":%u,\"droppedCount\":%lu,\"lastSyncEpochMs\":%llu",
+                 (unsigned)s.queueDepth, (unsigned)s.curvePending, (unsigned long)s.droppedCount,
+                 (unsigned long long)s.lastSyncEpochMs);
+        out += sync;
+        out += String(",\"tokenRejected\":") + (s.tokenRejected ? "true" : "false");
+        out += ",\"syncError\":\"" + clean(s.syncError) + "\"";
+        char diag[192];
+        snprintf(diag, sizeof(diag),
+                 ",\"seenCount\":%u,\"lastScanEpochMs\":%llu,\"syncCycles\":%lu,\"resyncPending\":%s,"
+                 "\"resyncId\":%lu,\"resyncCleared\":%u,\"resyncQueued\":%u}",
+                 (unsigned)s.seenCount, (unsigned long long)s.lastScanEpochMs, (unsigned long)s.syncCycles,
+                 s.resyncPending ? "true" : "false", (unsigned long)s.resyncId, (unsigned)s.resyncCleared,
+                 (unsigned)s.resyncQueued);
+        out += diag;
+        sendJson(r, out);
+    });
+    // Resync: the sync task clears the "seen" entries of the controller shots in the ledger so
+    // they are queued again (server eventId idempotency prevents duplicates). Never blocks: the
+    // handler only records the request and wakes the task; the outcome is reported by
+    // /api/v1/journal/status (resyncId == id, resyncCleared, resyncQueued). No token involved.
+    http->on("/api/v1/journal/resync", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        uint32_t id = 0;
+        switch (journalRequestResync(&id)) {
+            case JournalResyncStart::Ok: {
+                char out[64];
+                snprintf(out, sizeof(out), "{\"ok\":true,\"pending\":true,\"id\":%lu}", (unsigned long)id);
+                sendJson(r, out, 202);
+                return;
+            }
+            case JournalResyncStart::NotLinked:
+                sendJson(r, "{\"ok\":false,\"err\":\"not linked\"}", 409);
+                return;
+            case JournalResyncStart::TokenRejected:
+                sendJson(r, "{\"ok\":false,\"err\":\"token rejected, re-pair\"}", 409);
+                return;
+            case JournalResyncStart::NoTask:
+            default:
+                sendJson(r, "{\"ok\":false,\"err\":\"sync not running\"}", 503);
+                return;
+        }
+    });
+    http->on("/api/v1/journal/pair", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA in progress\"}", 409);
+            return;
+        }
+        if (!journalStartPairing()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"already linked or pairing\"}", 409);
+            return;
+        }
+        sendJson(r, "{\"ok\":true}");
+    });
+    http->on("/api/v1/journal/claim", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        String code;
+        if (r->hasArg("code")) code = r->arg("code");
+        else if (r->hasParam("code", true)) code = r->getParam("code", true)->value();
+        char normalized[9];
+        if (code.length() > 32 || !journalNormalizeCode(code.c_str(), normalized, sizeof(normalized))) {
+            sendJson(r, "{\"ok\":false,\"err\":\"invalid code format\"}", 400);
+            return;
+        }
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA in progress\"}", 409);
+            return;
+        }
+        if (!journalClaimCode(normalized)) {
+            sendJson(r, "{\"ok\":false,\"err\":\"already linked or pairing\"}", 409);
+            return;
+        }
+        sendJson(r, "{\"ok\":true}");
+    });
+    http->on("/api/v1/journal/unlink", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        if (!journalUnlink()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"unlink failed\"}", 500);
+            return;
+        }
+        sendJson(r, "{\"ok\":true}");
+    });
 #if defined(SB_BENCH) && (SB_BENCH != 0)
     http->on("/api/v1/cmd/MANUAL_POWER", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
@@ -1463,6 +1576,41 @@ void WebApi::begin(AsyncWebServer* http, uint16_t wsPort) {
     });
 
     // ---- bench / diagnostics ---------------------------------------------------------------------
+    // Journal TLS probe (bench-only trigger). POST starts the probe in its own task and returns at
+    // once; GET reads the latest result. The handler never touches the network itself.
+    http->on("/api/v1/bench/journal-tls", HTTP_POST, [](AsyncWebServerRequest* r) {
+        if (originRejected(r)) return;
+        if (g_ota.isBusy()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"OTA in progress\"}", 409);
+            return;
+        }
+        if (!startJournalTlsProbe()) {
+            sendJson(r, "{\"ok\":false,\"err\":\"probe already running\"}", 409);
+            return;
+        }
+        sendJson(r, "{\"ok\":true,\"started\":true}");
+    });
+    http->on("/api/v1/bench/journal-tls", HTTP_GET, [](AsyncWebServerRequest* r) {
+        const JournalTlsProbeResult res = journalTlsProbeResult();
+        // Built by hand (no ArduinoJson) to avoid any version dependence. The error text is fixed
+        // internal text or HTTPClient::errorToString(); quotes/backslashes/controls are still
+        // dropped so the JSON can never be broken.
+        String err;
+        for (const char* p = res.error; *p; ++p) {
+            if (*p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x7f) err += *p;
+        }
+        String out = String("{\"ok\":") + (res.ok ? "true" : "false") +
+                     ",\"done\":" + (res.done ? "true" : "false") +
+                     ",\"running\":" + (res.running ? "true" : "false") +
+                     ",\"httpCode\":" + String(res.httpCode) +
+                     ",\"elapsedMs\":" + String((unsigned long)res.elapsedMs) +
+                     ",\"freeHeapBefore\":" + String((unsigned long)res.freeHeapBefore) +
+                     ",\"freeHeapAfter\":" + String((unsigned long)res.freeHeapAfter) +
+                     ",\"largestBlockBefore\":" + String((unsigned long)res.largestBlockBefore) +
+                     ",\"stackHighWaterBytes\":" + String((unsigned long)res.stackHighWaterBytes) +
+                     ",\"error\":\"" + err + "\"}";
+        sendJson(r, out);
+    });
     http->on("/api/v1/bench/sim/bar", HTTP_POST, [](AsyncWebServerRequest* r) {
         if (originRejected(r)) return;
         if (g_ota.isBusy() || !g_brew.simulationMode()) {

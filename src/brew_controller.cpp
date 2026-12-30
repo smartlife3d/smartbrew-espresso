@@ -240,9 +240,15 @@ void BrewController::releaseOtaMaintenance(bool rearmHardware) {
     _otaReleaseRearm.store(rearmHardware, std::memory_order_release);
     _otaReleasePending.store(true, std::memory_order_release);
     const uint32_t startMs = millis();
+    // Core 1 ticks every 10 ms but has been seen stalling 150-180 ms while flash is busy, so wait
+    // long enough to cover that. If it still has not run, the request stays pending and Core 1
+    // processes it on its next tick (the self-heal in tick() also covers a lost request).
     while (_otaReleasePending.load(std::memory_order_acquire) &&
-           (uint32_t)(millis() - startMs) < 200UL) {
+           (uint32_t)(millis() - startMs) < 1000UL) {
         vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (_otaReleasePending.load(std::memory_order_acquire)) {
+        SB_LOGW("OTA maintenance release not yet processed by Core 1 after 1 s - left pending");
     }
 }
 
@@ -1075,13 +1081,15 @@ void BrewController::beginShotRun(uint32_t now, bool simulated) {
     _flowCal.reset();
     g_pid.reset(0.0f);
     g_pid.clearManual();
+    // Tag the capture's origin so journal sync can tell real controller shots from simulated ones.
     if (simulated) {
         char simProfName[SB_PROFILE_NAME_LEN];
         snprintf(simProfName, sizeof(simProfName), "%s (SIM)",
                  g_profile.profile().name[0] ? g_profile.profile().name : "Default");
-        g_history.resetCapture(g_profile.profile().id[0] ? g_profile.profile().id : "default", simProfName);
+        g_history.resetCapture(g_profile.profile().id[0] ? g_profile.profile().id : "default", simProfName,
+                               ShotMeta{ShotOrigin::Simulation, true, false});
     } else {
-        g_history.resetCapture();
+        g_history.resetCapture(nullptr, nullptr, ShotMeta{ShotOrigin::Controller, false, _shotHadScale});
     }
     g_scale.resetRegression();
 }
@@ -1706,6 +1714,21 @@ void BrewController::tick(uint32_t nowMs) {
 
     // 0. Serialized OTA maintenance ownership transitions (Core 1 is sole owner of arm/disarm and
     //    physical actuation; process these BEFORE draining commands so START/FLUSH/ARM cannot race).
+    //    Self-heal: Core 1 ownership must never outlive the OTA session. g_ota.isBusy() is set
+    //    before acquireOtaMaintenance() and cleared only after releaseOtaMaintenance() has been
+    //    requested (or on success, never, because the board reboots). If ownership is still held
+    //    while no session is busy and no handshake is in flight, the release was lost or timed
+    //    out: release it here with a full re-arm so the machine recovers without a reboot.
+    //    isBusy() is read first so a release that raced this check is seen as pending below.
+    const bool otaIdle = !g_ota.isBusy();
+    const bool otaOrphaned = _otaMaintOwned && otaIdle &&
+                             _otaMaintReq.load(std::memory_order_acquire) == 0U &&
+                             !_otaReleasePending.load(std::memory_order_acquire);
+    if (otaOrphaned) {
+        SB_LOGW("OTA maintenance ownership orphaned (no OTA session active) - recovering on Core 1");
+        _otaReleaseRearm.store(true, std::memory_order_release);
+        _otaReleasePending.store(true, std::memory_order_release);
+    }
     if (_otaReleasePending.load(std::memory_order_acquire)) {
         _otaMaintOwned = false;
         if (_otaReleaseRearm.load(std::memory_order_acquire)) {
@@ -2169,7 +2192,8 @@ void BrewController::tick(uint32_t nowMs) {
                     _idleStartMs = now;
                     _historyDecimate = 0; // R3-08: clean 100 ms alignment for passive capture
                     _peakBar = 0.0f; // R2-12: reset peakBar on passive shot start
-                    g_history.resetCapture("passive", "Passive Manual/Autofill"); // R2-12: dedicated passive profile
+                    g_history.resetCapture("passive", "Passive Manual/Autofill",
+                                           ShotMeta{ShotOrigin::Passive, false, g_scale.connected()}); // R2-12: dedicated passive profile
                     SB_LOGI("Mains AC active in IDLE: machine autofill / manual bypass (100%% passthrough)");
                 }
 
