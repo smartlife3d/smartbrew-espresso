@@ -151,15 +151,31 @@ int main() {
         check(std::strstr(buf, "\"timeQuality\":\"unknown\"") != nullptr, "unknown quality string");
     }
     {
+        // Profile target: written before "s" when set, left out when 0 or out of range.
+        ShotHeaderFields f{3, 42, "p1", "Classic 9-Bar", 1700000000123ULL, 31250, 9.5f, 36.0f, 120,
+                           kEvt, ShotMeta{ShotOrigin::Controller, false, true}, TimeQuality::Synced, 36.5f};
+        char buf[768];
+        formatShotHeader(buf, sizeof(buf), f, true);
+        check(std::strstr(buf, "\"timeQuality\":\"synced\",\"targetWeightG\":36.5,\"s\":[") != nullptr,
+              "target weight written just before \"s\"");
+        f.targetWeightG = 0.0f;
+        formatShotHeader(buf, sizeof(buf), f, true);
+        check(std::strstr(buf, "targetWeightG") == nullptr, "no target weight when 0");
+        f.targetWeightG = 5000.0f;
+        formatShotHeader(buf, sizeof(buf), f, true);
+        check(std::strstr(buf, "targetWeightG") == nullptr, "no target weight when out of range");
+    }
+    {
         // Worst case: maximum escaped id/name (83 chars each, the escId/escName capacity minus NUL
         // for the id), maximum integers and the largest finite floats.
         const std::string id(83, 'i');
         const std::string name(83, 'n');
         ShotHeaderFields f{UINT32_MAX, UINT32_MAX, id.c_str(), name.c_str(), UINT64_MAX, UINT32_MAX,
                            3.4028234e38f, 3.4028234e38f, UINT32_MAX, kEvt,
-                           ShotMeta{ShotOrigin::Controller, true, true}, TimeQuality::Estimated};
+                           ShotMeta{ShotOrigin::Controller, true, true}, TimeQuality::Estimated, 999.9f};
         char buf[768];
         const int n = formatShotHeader(buf, sizeof(buf), f, true);
+        std::printf("  worst-case header: %d bytes\n", n);
         check(n > 0 && n < (int)sizeof(buf), "worst-case header fits in 768 bytes without truncation");
         check(std::strlen(buf) == (size_t)n, "worst-case length matches the returned count");
         check(std::strcmp(buf + n - 5, "\"s\":[") == 0, "worst-case header still ends with \"s\":[");

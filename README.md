@@ -109,17 +109,24 @@ New in 1.7.0. Pair the controller with your
 shows up there within about a minute of it ending. There is nothing to export or type in.
 
 ![A shot in Coffee Brew Logger synced from the controller: dose, yield, time, bean, grinder and brewer, with the shot's pressure curve over the profile target and a 9.7 bar peak](docs/images/sync-brew-logger-sync-history.png)
-<sub>**A synced shot in the journal.** The controller sends the yield, shot time, profile, peak
-pressure and the full pressure, target, flow and weight curve. The journal fills in the bean,
-grinder, brewer, dose, grind and temperature from the device's brew defaults.</sub>
+<sub>**A synced shot in the journal.** The controller sends the yield, shot time, profile and its
+target yield, peak pressure and the full pressure, target, flow and weight curve. The journal
+takes the bean from the device's brew defaults, and the grinder, brewer, dose, grind and
+temperature from the recipe it keeps for that profile.</sub>
 
 | | |
 |---|---|
 | ![Controller settings, Tools tab: Coffee Brew Logger section showing Linked, an empty upload queue, the last sync time, Resync shots and Unlink](docs/images/sync-controller-sync-setup.png) | ![Coffee Brew Logger, Connected devices: a linked SmartBrew device with its brew defaults, plus Show pairing code and Enter code from device to add another](docs/images/sync-brew-logger-sync-setup.png) |
-| **On the controller** (Settings → Tools → Coffee Brew Logger). Link status, upload queue, last sync, **Resync shots** and **Unlink**. | **In the journal** (Connected devices). Pair with a code shown on either side, then set the brew defaults that each synced shot starts from. |
+| **On the controller** (Settings → Tools → Coffee Brew Logger). Link status, upload queue, last sync, **Resync shots** and **Unlink**. | **In the journal** (Connected devices). Pair with a code shown on either side, then pick the bean (and batch) that synced shots use. |
 
 - **Pairing works from either side.** The controller shows a code to enter in the journal, or
   the journal shows one to type on the controller. Approve the link in the journal.
+- **Each profile becomes a recipe.** The first shot with a profile creates a recipe of the same
+  name in the journal, with the profile's target as its yield. Add the grinder, brewer, dose,
+  grind and temperature to that recipe once: the shots already waiting for those details are
+  completed (and their dose taken from stock), and every later shot with the profile uses them.
+  Renaming the profile or changing its target on the controller updates the recipe; nothing
+  else in it is overwritten.
 - **Only new shots are sent.** Shots already on the controller when you pair stay local.
   **Resync shots** queues the shots recorded since pairing again, and the journal skips any it
   already holds.

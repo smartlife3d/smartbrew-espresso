@@ -103,6 +103,7 @@ private:
         uint32_t   durationMs = 0;
         char       profileId[40] = {0};
         char       profileName[SB_PROFILE_NAME_LEN] = {0};
+        float      targetWeightG = 0.0f;   // the profile's target yield, 0 when not a profile run
         ShotMeta   meta;
         bool       valid      = false;
     };
@@ -121,6 +122,7 @@ private:
     float      _settledDoseG = 0.0f;    // the settled yield of the live capture
     char       _profileId[40] = {0};
     char       _profileName[SB_PROFILE_NAME_LEN] = {0};
+    float      _targetWeightG = 0.0f;   // target yield of the profile the live capture runs
     ShotMeta   _meta;                   // classification of the live capture
     uint8_t    _nextSlot = 0;
     uint32_t   _nextSeq  = 1;

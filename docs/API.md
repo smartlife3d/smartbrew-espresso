@@ -334,4 +334,9 @@ the headers only:
 `doseG` is the settled yield in the cup, and `dose_g` repeats it. Shots posted by a client keep
 the client's `s` array as sent and have `count` 0.
 
+A shot that ran a controller profile also has `targetWeightG`, the profile's target yield at the
+moment the shot started. Passive, simulated and posted shots, and shots saved by earlier firmware,
+do not have it. The Coffee Brew Logger sync sends it with the shot; the journal uses it as the
+yield of the recipe it keeps for that profile.
+
 See also: [Operation.md](Operation.md), [Testing.md](Testing.md), [../README.md](../README.md).

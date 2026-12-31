@@ -186,7 +186,8 @@ bool parseLedgerSummary(String& summary, PsramJsonDocument& doc) {
     StaticJsonDocument<384> filter;
     JsonObject fs = filter["shots"].createNestedObject();
     for (const char* k : {"eventId", "origin", "isSimulation", "scaleValid", "timeQuality", "epochMs",
-                          "durationMs", "peakBar", "doseG", "profileId", "profileName", "seq", "slot"})
+                          "durationMs", "peakBar", "doseG", "profileId", "profileName", "seq", "slot",
+                          "targetWeightG"})
         fs[k] = true;
     const DeserializationError e =
         doc.capacity() ? deserializeJson(doc, mutableBuf(summary), DeserializationOption::Filter(filter))
@@ -1050,6 +1051,7 @@ struct OutboxRec {
     uint32_t seq;     // ledger seq (persisted as "seq"; 0 in files from earlier builds)
     double peakBar;   // double: the JSON layer stores doubles, so values round-trip unchanged
     double yieldG;
+    double targetWeightG;  // profile target yield; 0 = unknown (persisted as "targetWeightG")
     uint8_t attempts;
     uint8_t stage;    // kStageSummary or kStageCurve (persisted as "stage"; absent = summary)
     bool scaleValid;
@@ -1167,6 +1169,8 @@ bool recFromJson(JsonObjectConst o, const char* epochKey, const char* yieldKey, 
     r.seq = o["seq"] | (uint32_t)0;
     r.peakBar = o["peakBar"] | 0.0;
     r.yieldG = o[yieldKey] | 0.0;
+    // Absent in ledger files and outbox files from earlier builds.
+    r.targetWeightG = o["targetWeightG"] | 0.0;
     r.scaleValid = o["scaleValid"] | false;
     return true;
 }
@@ -1183,6 +1187,8 @@ void recToJson(const OutboxRec& r, JsonObject o, bool withRetry) {
     o["peakBar"] = r.peakBar;
     o["yieldG"] = r.yieldG;
     o["scaleValid"] = r.scaleValid;
+    // Only a real target is sent; the journal uses it as the yield of this profile's recipe.
+    if (r.targetWeightG > 0 && r.targetWeightG <= 1000) o["targetWeightG"] = r.targetWeightG;
     o["isSimulation"] = false;   // simulated shots are never queued
     if (withRetry) {
         o["attempts"] = r.attempts;

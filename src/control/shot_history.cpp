@@ -239,10 +239,13 @@ void ShotHistory::resetCapture(const char* profId, const char* profName, ShotMet
     if (profId && profName) {
         strlcpy(_profileId,   profId,   sizeof(_profileId));
         strlcpy(_profileName, profName, sizeof(_profileName));
+        _targetWeightG = 0.0f;   // named by the caller (passive, sim): not a profile run
     } else {
         const Profile& p = g_profile.profile();
         strlcpy(_profileId,   p.id,   sizeof(_profileId));
         strlcpy(_profileName, p.name, sizeof(_profileName));
+        // The journal uses it as the recipe yield for this profile.
+        _targetWeightG = p.targetWeightG;
     }
 }
 
@@ -268,6 +271,7 @@ void ShotHistory::freezeShot(uint32_t shotDurationMs) {
     _frozen.durationMs = shotFrozenDurationMs(shotDurationMs, lastSampleMs);
     strlcpy(_frozen.profileId,   _profileId,   sizeof(_frozen.profileId));
     strlcpy(_frozen.profileName, _profileName, sizeof(_frozen.profileName));
+    _frozen.targetWeightG = _targetWeightG;
     _frozen.meta = _meta;
     _frozen.valid = true;
     // This shot's capture ends here. The next shot starts its own with resetCapture().
@@ -367,6 +371,7 @@ int ShotHistory::saveShot() {
     float    peak = 0.0f;
     char     profId[40] = {0};
     char     profName[SB_PROFILE_NAME_LEN] = {0};
+    float    targetG = 0.0f;
     ShotMeta meta;
 
     portENTER_CRITICAL(&_captureMux);
@@ -381,6 +386,7 @@ int ShotHistory::saveShot() {
         peak  = frozen ? _frozen.peakBar : _peakBar;
         strlcpy(profId,   frozen ? _frozen.profileId   : _profileId,   sizeof(profId));
         strlcpy(profName, frozen ? _frozen.profileName : _profileName, sizeof(profName));
+        targetG = frozen ? _frozen.targetWeightG : _targetWeightG;
         meta = frozen ? _frozen.meta : _meta;
         if (frozen) {
             std::swap(_writeScratch, _frozen.samples);
@@ -427,7 +433,7 @@ int ShotHistory::saveShot() {
     char head[768];
     const ShotHeaderFields hf{_nextSlot, seqNum, escId, escName, nowMs, durMs,
                               safeFloat(peak), safeFloat(writtenDose), count,
-                              eventId, meta, tq};
+                              eventId, meta, tq, safeFloat(targetG)};
     const int hn = formatShotHeader(head, sizeof(head), hf, true);
     bool writeOk = (hn > 0 && (size_t)hn < sizeof(head));
     if (writeOk) {

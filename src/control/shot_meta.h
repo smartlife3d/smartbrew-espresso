@@ -114,6 +114,9 @@ struct ShotHeaderFields {
     const char* eventId;
     ShotMeta    meta;
     TimeQuality timeQuality;
+    // Yield the profile aimed for (its targetWeightG). Written only when it is a real target
+    // (0 < g <= 1000); 0 for shots that did not run a controller profile.
+    float       targetWeightG = 0.0f;
 };
 
 // Formats the ledger header into out (snprintf semantics: returns the length that would have been
@@ -121,16 +124,21 @@ struct ShotHeaderFields {
 // is true (the caller streams the rows and closes with `]}`), or with `"s":` when false (the caller
 // appends a complete samples array and `}`).
 inline int formatShotHeader(char* out, size_t cap, const ShotHeaderFields& f, bool openSamplesArray) {
+    // Optional field, so headers without a profile target stay exactly as before.
+    char target[32] = "";
+    if (f.targetWeightG > 0.0f && f.targetWeightG <= 1000.0f) {
+        std::snprintf(target, sizeof(target), "\"targetWeightG\":%.1f,", (double)f.targetWeightG);
+    }
     return std::snprintf(out, cap,
              "{\"slot\":%u,\"seq\":%lu,\"id\":\"%u-%llu\",\"profileId\":\"%s\",\"profileName\":\"%s\","
              "\"epochMs\":%llu,\"durationMs\":%lu,\"peakBar\":%.2f,\"doseG\":%.2f,\"dose_g\":%.2f,\"count\":%u,"
              "\"eventId\":\"%s\",\"origin\":\"%s\",\"isSimulation\":%s,\"scaleValid\":%s,\"timeQuality\":\"%s\","
-             "\"s\":%s",
+             "%s\"s\":%s",
              (unsigned)f.slot, (unsigned long)f.seq, (unsigned)f.slot, (unsigned long long)f.epochMs,
              f.escProfileId, f.escProfileName,
              (unsigned long long)f.epochMs, (unsigned long)f.durationMs,
              f.peakBar, f.doseG, f.doseG, (unsigned)f.count,
              f.eventId, shotOriginName(f.meta.origin), f.meta.isSimulation ? "true" : "false",
              f.meta.scaleValid ? "true" : "false", timeQualityName(f.timeQuality),
-             openSamplesArray ? "[" : "");
+             target, openSamplesArray ? "[" : "");
 }
